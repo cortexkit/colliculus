@@ -1817,6 +1817,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             admitted: Mutex::default(),
             releases: Mutex::default(),
         });
+        let owner = Arc::new(concurrency::Tracking::default());
         f.jobs = Jobs::new(
             f.store.clone(),
             f.clock.clone(),
@@ -1825,7 +1826,8 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             f.objects.clone(),
             router.clone(),
             None,
-        );
+        )
+        .with_budget(Budget::new(owner.clone()), owner.clone());
         let request = SubmitRequest::new(
             "post-admission-check".into(),
             Kind::Image,
@@ -1838,6 +1840,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
         )
         .with_decision_id("decision".into());
         let error = f.jobs.submit("alice", request).await.unwrap_err();
+        assert_eq!(*owner.releases.lock().unwrap(), ["hold-0"]);
         assert_eq!(
             error.code,
             if changed_fact.is_some() {

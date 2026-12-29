@@ -92,8 +92,8 @@ impl KeyCheck for JobKeyCheck {
             .check_until_for(question, false, expected_owner, until)
             .await
         {
-            Ok(Approval::Allowed(hold)) => {
-                self.save(hold).map_err(terminal)?;
+            Ok(Approval::Allowed(paying_hold)) => {
+                self.save(paying_hold, hold.as_ref()).map_err(terminal)?;
                 Ok(true)
             }
             // Without an answer the job goes on, as when it was submitted.
@@ -123,8 +123,14 @@ impl JobKeyCheck {
 
     /// The first answer may have brought no hold, or there was none at all. The row
     /// gets what this one says, because usage and the release are matched by it.
-    fn save(&self, hold: Option<Hold>) -> Result<(), Refusal> {
-        let reservation = self.budget.reservation(hold);
+    fn save(&self, hold: Option<Hold>, inherited: Option<&Hold>) -> Result<(), Refusal> {
+        let stored = hold.as_ref().map(Hold::to_stored);
+        // A verdict can repeat the hold that the row already owned. If the job
+        // ended while the verdict was out, its terminal path still owns that
+        // release; only a newly allocated hold needs a reservation here.
+        let reservation = self
+            .budget
+            .reservation(hold.filter(|hold| Some(hold) != inherited));
         let changed = self
             .store
             .lock()
@@ -133,11 +139,7 @@ impl JobKeyCheck {
             .execute(
                 "UPDATE jobs SET budget_request_id=?2,budget_hold_id=ifnull(?3,budget_hold_id)
                  WHERE id=?1 AND status IN ('queued','running')",
-                params![
-                    self.job_id,
-                    self.question.request_id,
-                    reservation.hold().map(Hold::to_stored)
-                ],
+                params![self.job_id, self.question.request_id, stored],
             )
             .map_err(db)?;
         // A job that has ended meanwhile releases no hold any more, so this one is

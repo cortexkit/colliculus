@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore},
-    task::{JoinError, JoinHandle},
+    task::{JoinError, JoinHandle, JoinSet},
     time::Instant,
 };
 
@@ -228,8 +228,11 @@ struct Inner {
     runner: Option<Arc<dyn JobRunner>>,
     budget: Budget,
     next_budget_release_ms: Mutex<Option<u64>>,
+    releasing_budget: Mutex<BTreeSet<String>>,
+    budget_releases: Mutex<JoinSet<()>>,
     estimator: Option<Arc<dyn BatchEstimator>>,
     gate: AsyncMutex<()>,
+    submitting: [AtomicUsize; 4],
     /// A place for each recording that is measured. Closed when the lane stops.
     measuring: Arc<Semaphore>,
     lanes: [AsyncMutex<()>; 4],
@@ -245,9 +248,84 @@ struct Inner {
     stopping: AtomicBool,
 }
 
+impl Inner {
+    fn schedule_budget_release(&self, when: u64) {
+        let mut due = self.next_budget_release_ms.lock().unwrap();
+        *due = Some(due.map_or(when, |earlier| earlier.min(when)));
+    }
+}
+
 /// Each instance owns its task handles; the store and clock survive replacement.
 #[derive(Clone)]
 pub struct Jobs(Arc<Inner>);
+
+/// A submit waiting on a peer counts like a queued job, even if its caller leaves.
+struct Place<'a>(&'a AtomicUsize);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct BudgetRelease<'a> {
+    inner: &'a Inner,
+    hold: String,
+    answered: bool,
+}
+
+impl Drop for BudgetRelease<'_> {
+    fn drop(&mut self) {
+        // A task can be aborted while it waits on Spending Tracker. The row
+        // still owns the hold, so the timer can try again.
+        if !self.answered {
+            let retry = self
+                .inner
+                .clock
+                .now_ms()
+                .saturating_add(BUDGET_RELEASE_RETRY_MS);
+            self.inner.schedule_budget_release(retry);
+        }
+        self.inner
+            .releasing_budget
+            .lock()
+            .unwrap()
+            .remove(&self.hold);
+    }
+}
+
+struct UncommittedAdmission<'a> {
+    jobs: &'a Jobs,
+    tool: Option<&'a Arc<ToolCall>>,
+    id: Option<String>,
+}
+
+impl UncommittedAdmission<'_> {
+    fn release(&mut self) -> Option<JoinHandle<()>> {
+        let id = self.id.take()?;
+        let request = release_request(&id, self.jobs.0.clock.now_ms());
+        if let Some(call) = self.tool {
+            let _ = call.routing().enqueue_release(request);
+            return None;
+        }
+        let routing = self.jobs.0.routing.clone();
+        Some(
+            tokio::runtime::Handle::try_current()
+                .ok()?
+                .spawn(async move {
+                    let _ = routing.account_observe(request).await;
+                }),
+        )
+    }
+}
+
+impl Drop for UncommittedAdmission<'_> {
+    fn drop(&mut self) {
+        // A dropped request may already own a grant. Routing also expires the
+        // grant if the process is gone and cannot send the finish.
+        drop(self.release());
+    }
+}
 
 /// What the scheduler needs of a queued or running job. Nothing here may come
 /// from the table itself: see `lane.sql`.
@@ -412,8 +490,11 @@ impl Jobs {
             runner,
             budget: Budget::default(),
             next_budget_release_ms: Mutex::default(),
+            releasing_budget: Mutex::default(),
+            budget_releases: Mutex::default(),
             estimator: None,
             gate: AsyncMutex::new(()),
+            submitting: std::array::from_fn(|_| AtomicUsize::new(0)),
             measuring: Arc::new(Semaphore::new(MEASURED_AT_ONCE)),
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
             health: Health::default(),
@@ -458,17 +539,26 @@ impl Jobs {
         if self.0.stopping.load(Ordering::Acquire) {
             return Err(refusal("lane_paused", true));
         }
+        let submitting = index(kind).map_or(0, |i| self.0.submitting[i].load(Ordering::Acquire));
         let waiting = self
             .live()?
             .iter()
             .filter(|row| row.status == "queued" && row.kind == *kind)
             .count();
-        if waiting >= self.0.options.queue_depth {
+        if waiting.saturating_add(submitting) >= self.0.options.queue_depth {
             let mut error = refusal("queue_full", true);
             error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Called under the gate, so two submits cannot claim the last place.
+    fn take_place(&self, kind: &Kind) -> Result<Place<'_>, Refusal> {
+        self.room_for(kind)?;
+        let count = &self.0.submitting[index(kind).ok_or_else(storage)?];
+        count.fetch_add(1, Ordering::AcqRel);
+        Ok(Place(count))
     }
 
     fn rows<T>(
@@ -786,7 +876,6 @@ impl Jobs {
         };
         if changed {
             self.0.tool_jobs.finish(id, now);
-            self.release_unused_budget(id).await?;
             self.refresh()?;
             if let Some(failure) = &failure {
                 if let Some(job) = self.load(id)? {
@@ -823,13 +912,11 @@ impl Jobs {
                 .row(OBJECT_WORK_BY_JOB, [id], ObjectWork::decode)?
                 .ok_or_else(|| refusal("unknown_job", false))?;
             self.0.tool_jobs.finish(id, now);
-            self.release_unused_budget(id).await?;
             self.sync_objects(&work).await?;
             self.announce_end(&work);
             self.refresh()?;
             drop(_gate);
-            self.dispatch().await?;
-            return Ok(());
+            return self.dispatch_then_release([id]).await;
         };
         match accounting::in_time(row.deadline, now, outcome) {
             Ok(output) => {
@@ -844,17 +931,28 @@ impl Jobs {
             }
         }
         drop(_gate);
-        self.dispatch().await?;
-        Ok(())
+        self.dispatch_then_release([id]).await
+    }
+
+    async fn dispatch_then_release<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Refusal> {
+        let mut result = self.dispatch().await.map(drop);
+        for id in ids {
+            result = result.and(self.release_unused_budget(id).await);
+        }
+        result
     }
 
     async fn release_unused_budget(&self, id: &str) -> Result<(), Refusal> {
         if !self.0.budget.enabled() {
             return Ok(());
         }
-        let hold: Option<String> = {
+        let claim = {
+            let mut active = self.0.releasing_budget.lock().map_err(|_| storage())?;
             let store = self.0.store.lock().map_err(|_| storage())?;
-            store
+            let hold: Option<String> = store
                 .connection()
                 .query_row(
                     "SELECT budget_hold_id FROM jobs WHERE id=?1 AND budget_hold_id IS NOT NULL
@@ -863,38 +961,52 @@ impl Jobs {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(db)?
-        };
-        if let Some(stored) = hold {
-            let hold = Hold::from_stored(stored.clone());
-            if matches!(
-                self.0.budget.release(&hold).await,
-                Ok(_) | Err(Unanswered::OtherOwner)
-            ) {
-                self.0
-                    .store
-                    .lock()
-                    .map_err(|_| storage())?
-                    .connection()
-                    .execute(
-                        "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND budget_hold_id=?2",
-                        (id, &stored),
-                    )
-                    .map_err(db)?;
-            } else {
-                self.0
-                    .next_budget_release_ms
-                    .lock()
-                    .map_err(|_| storage())?
-                    .get_or_insert_with(|| {
-                        self.0
-                            .clock
-                            .now_ms()
-                            .saturating_add(BUDGET_RELEASE_RETRY_MS)
-                    });
+                .map_err(db)?;
+            let Some(hold) = hold.filter(|hold| active.insert(hold.clone())) else {
+                return Ok(());
+            };
+            BudgetRelease {
+                inner: &self.0,
+                hold,
+                answered: false,
             }
+        };
+        let mut claim = claim;
+        let hold = Hold::from_stored(claim.hold.clone());
+        if matches!(
+            self.0.budget.release(&hold).await,
+            Ok(_) | Err(Unanswered::OtherOwner)
+        ) {
+            self.0
+                .store
+                .lock()
+                .map_err(|_| storage())?
+                .connection()
+                .execute(
+                    "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND budget_hold_id=?2",
+                    (id, &claim.hold),
+                )
+                .map_err(db)?;
+            claim.answered = true;
         }
         Ok(())
+    }
+
+    fn release_in_background(&self, jobs: Vec<String>) {
+        if self.0.budget.enabled() && !jobs.is_empty() {
+            let mut releases = self.0.budget_releases.lock().unwrap();
+            if self.0.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            while releases.try_join_next().is_some() {}
+            let service = self.clone();
+            for id in jobs {
+                let service = service.clone();
+                releases.spawn(async move {
+                    let _ = service.release_unused_budget(&id).await;
+                });
+            }
+        }
     }
 
     async fn release_terminal_holds(&self) -> Result<(), Refusal> {
@@ -918,135 +1030,146 @@ impl Jobs {
     // whose task in turn completes through the same scheduling path.
     fn dispatch(&self) -> Pin<Box<dyn Future<Output = Result<usize, Refusal>> + Send + '_>> {
         Box::pin(async move {
-            let _gate = self.0.gate.lock().await;
-            if self.0.stopping.load(Ordering::Acquire) {
-                return Ok(0);
+            let mut released = Vec::new();
+            let result = self.dispatch_locked(&mut released).await;
+            self.release_in_background(released);
+            result
+        })
+    }
+
+    async fn dispatch_locked(&self, released: &mut Vec<String>) -> Result<usize, Refusal> {
+        let _gate = self.0.gate.lock().await;
+        if self.0.stopping.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        for work in self.pending_objects()? {
+            self.sync_objects(&work).await?;
+        }
+        let now = self.0.clock.now_ms();
+        let (late, live): (Vec<_>, Vec<_>) = self
+            .live()?
+            .into_iter()
+            .partition(|row| accounting::late(row.deadline, now));
+        for row in late {
+            let failure = Some(accounting::deadline_exceeded());
+            if self.terminal(&row.job_id, "failed", failure, None).await? {
+                self.stop_task(&row.job_id).await?;
+                released.push(row.job_id);
             }
-            for work in self.pending_objects()? {
-                self.sync_objects(&work).await?;
+        }
+        let Some(runner) = &self.0.runner else {
+            return Ok(0);
+        };
+        let mut slots = Slots::default();
+        let (mut queued, mut taken_up) = (Vec::new(), Vec::new());
+        for row in live {
+            if let Some(slot) = &row.slot {
+                slots.take(&row.kind, slot);
             }
-            let now = self.0.clock.now_ms();
-            let (late, live): (Vec<_>, Vec<_>) = self
-                .live()?
-                .into_iter()
-                .partition(|row| accounting::late(row.deadline, now));
-            for row in late {
-                let failure = Some(accounting::deadline_exceeded());
-                if self.terminal(&row.job_id, "failed", failure, None).await? {
-                    self.stop_task(&row.job_id).await?;
+            if row.status == "running" {
+                if self.waits_to_go_on(&row.job_id)? {
+                    taken_up.push(row);
                 }
+            } else if row.slot.is_none() {
+                queued.push(row);
             }
-            let Some(runner) = &self.0.runner else {
-                return Ok(0);
+        }
+        queued.sort_by_key(|row| (!self.interactive(row), row.seq));
+        let mut started = 0;
+        for row in taken_up {
+            let tool = if row.tool_job {
+                // Recovery must reattach the media task's scoped routing handle
+                // before the job can report on the provider's result.
+                let Some((task, _)) = self.0.tool_jobs.attempt(&row.job_id) else {
+                    continue;
+                };
+                Some(task)
+            } else {
+                None
             };
-            let mut slots = Slots::default();
-            let (mut queued, mut taken_up) = (Vec::new(), Vec::new());
-            for row in live {
-                if let Some(slot) = &row.slot {
-                    slots.take(&row.kind, slot);
-                }
-                if row.status == "running" {
-                    if self.waits_to_go_on(&row.job_id)? {
-                        taken_up.push(row);
+            let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
+            job.vendor_work = self.vendor_work(&row.job_id)?;
+            let work = job.vendor_work.as_ref().ok_or_else(storage)?;
+            job.account_provider
+                .clone_from(&work.admission.account.provider);
+            self.start(runner, job, tool)?;
+            started += 1;
+        }
+        for row in queued {
+            if self
+                .0
+                .unavailable
+                .lock()
+                .map_err(|_| storage())?
+                .contains(&row.model)
+            {
+                continue;
+            }
+            let _lane = self.0.lanes[index(&row.kind).ok_or_else(storage)?]
+                .lock()
+                .await;
+            let Some(slot) = self.free_slot(&row, &slots) else {
+                continue;
+            };
+            if self.rate_due(&row, now)?.is_some() {
+                continue;
+            }
+            let tool = if row.tool_job {
+                let Some(tool) = self.0.tool_jobs.attempt(&row.job_id) else {
+                    if self.terminal(&row.job_id, "cancelled", None, None).await? {
+                        released.push(row.job_id);
                     }
-                } else if row.slot.is_none() {
-                    queued.push(row);
-                }
-            }
-            queued.sort_by_key(|row| (!self.interactive(row), row.seq));
-            let mut started = 0;
-            for row in taken_up {
-                let tool = if row.tool_job {
-                    // Its media task may still have to bring back the way to routing.
-                    let Some((task, _)) = self.0.tool_jobs.attempt(&row.job_id) else {
-                        continue;
-                    };
-                    Some(task)
-                } else {
-                    None
-                };
-                let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
-                job.vendor_work = self.vendor_work(&row.job_id)?;
-                let work = job.vendor_work.as_ref().ok_or_else(storage)?;
-                job.account_provider
-                    .clone_from(&work.admission.account.provider);
-                self.start(runner, job, tool)?;
-                started += 1;
-            }
-            for row in queued {
-                if self
-                    .0
-                    .unavailable
-                    .lock()
-                    .map_err(|_| storage())?
-                    .contains(&row.model)
-                {
-                    continue;
-                }
-                let _lane = self.0.lanes[index(&row.kind).ok_or_else(storage)?]
-                    .lock()
-                    .await;
-                let Some(slot) = self.free_slot(&row, &slots) else {
                     continue;
                 };
-                if self.rate_due(&row, now)?.is_some() {
-                    continue;
-                }
-                let tool = if row.tool_job {
-                    let Some(tool) = self.0.tool_jobs.attempt(&row.job_id) else {
-                        self.terminal(&row.job_id, "cancelled", None, None).await?;
-                        continue;
-                    };
-                    Some(tool)
-                } else {
-                    None
-                };
-                let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
-                let tool_task = tool.map(|(task, provider)| {
-                    // The registration that rate_due read is the one the
-                    // attempt sends under, so the cap and the send agree.
-                    job.account_provider = provider;
-                    job.key_check = job.key_check.take().or_else(|| task.call().key_check());
-                    task
-                });
-                let reserve = || {
-                    let mut store = self.0.store.lock().map_err(|_| storage())?;
-                    let tx = store.transaction().map_err(db)?;
+                Some(tool)
+            } else {
+                None
+            };
+            let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
+            let tool_task = tool.map(|(task, provider)| {
+                // The registration that rate_due read is the one the
+                // attempt sends under, so the cap and the send agree.
+                job.account_provider = provider;
+                job.key_check = job.key_check.take().or_else(|| task.call().key_check());
+                task
+            });
+            let reserve = || {
+                let mut store = self.0.store.lock().map_err(|_| storage())?;
+                let tx = store.transaction().map_err(db)?;
+                tx.execute(
+                    "UPDATE jobs SET lane_slot=?2 WHERE id=?1 AND status='queued'",
+                    params![row.job_id, slot],
+                )
+                .map_err(db)?;
+                if !row.local {
+                    expire_sends(&tx, now)?;
                     tx.execute(
-                        "UPDATE jobs SET lane_slot=?2 WHERE id=?1 AND status='queued'",
-                        params![row.job_id, slot],
+                        "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
+                        params![
+                            job.account_provider,
+                            i64::try_from(now).map_err(|_| storage())?
+                        ],
                     )
                     .map_err(db)?;
-                    if !row.local {
-                        expire_sends(&tx, now)?;
-                        tx.execute(
-                            "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
-                            params![
-                                job.account_provider,
-                                i64::try_from(now).map_err(|_| storage())?
-                            ],
-                        )
-                        .map_err(db)?;
-                    }
-                    tx.commit().map_err(db)
-                };
-                if let Some(task) = &tool_task {
-                    match task.call().while_open(reserve) {
-                        Err(error) if error.code == "call_closed" => continue,
-                        result => result?,
-                    }
-                } else {
-                    reserve()?;
                 }
-                slots.take(&row.kind, slot);
-                self.start(runner, job, tool_task)?;
-                started += 1;
+                tx.commit().map_err(db)
+            };
+            if let Some(task) = &tool_task {
+                match task.call().while_open(reserve) {
+                    Err(error) if error.code == "call_closed" => continue,
+                    result => result?,
+                }
+            } else {
+                reserve()?;
             }
-            if started > 0 {
-                self.refresh()?;
-            }
-            Ok(started)
-        })
+            slots.take(&row.kind, slot);
+            self.start(runner, job, tool_task)?;
+            started += 1;
+        }
+        if started > 0 {
+            self.refresh()?;
+        }
+        Ok(started)
     }
 
     fn start(
@@ -1117,7 +1240,8 @@ impl Jobs {
     /// Ends the accepted tool jobs that no media task has taken up. Nobody would ever
     /// collect their results.
     pub async fn end_unowned_tool_jobs(&self) -> Result<(), Refusal> {
-        let _gate = self.0.gate.lock().await;
+        let gate = self.0.gate.lock().await;
+        let mut ended = Vec::new();
         for row in self.live()?.into_iter().filter(|row| row.tool_job) {
             if self.waits_to_go_on(&row.job_id)? && self.0.tool_jobs.call(&row.job_id).is_none() {
                 self.terminal(
@@ -1128,8 +1252,12 @@ impl Jobs {
                 )
                 .await?;
                 self.stop_task(&row.job_id).await?;
+                ended.push(row.job_id);
             }
         }
+        drop(gate);
+        // Recovery still has to take up ordinary jobs before dispatch resumes.
+        self.release_in_background(ended);
         Ok(())
     }
 }
@@ -1155,7 +1283,7 @@ impl AdmissionWork for Jobs {
     }
 
     async fn fail_admission(&self, job_id: &str, failure: Failure) -> Result<(), Refusal> {
-        let _gate = self.0.gate.lock().await;
+        let gate = self.0.gate.lock().await;
         // An attempt marks its job running before it sends anything, so a job that
         // ends out of the queue was never sent.
         let mut ended = false;
@@ -1167,15 +1295,21 @@ impl AdmissionWork for Jobs {
                 .await?;
         }
         // A job that its provider has accepted goes on without the permission.
-        if ended
+        let ended = ended
             || self
                 .terminal_from(job_id, Reach::Unaccepted, "failed", Some(failure), None)
-                .await?
-        {
+                .await?;
+        if ended {
             self.stop_task(job_id).await?;
         }
+        drop(gate);
         // Routing settles before the job scheduler, so do not dispatch from a
         // lapse callback while other expired admissions still need to be stopped.
+        if ended && self.0.budget.enabled() {
+            // The lane's timer dispatches before returning the hold, without
+            // asking Spending Tracker inside the routing callback.
+            self.0.schedule_budget_release(self.0.clock.now_ms());
+        }
         Ok(())
     }
 }
@@ -1311,13 +1445,12 @@ impl Jobs {
         let mut result = Ok(());
         for id in &cancelled {
             result = self.stop_task(id).await.and(result);
-            result = self.release_unused_budget(id).await.and(result);
         }
         result?;
         self.refresh()?;
         drop(gate);
-        self.dispatch().await?;
-        Ok(())
+        self.dispatch_then_release(cancelled.iter().map(String::as_str))
+            .await
     }
 
     /// The answer to a repeated submit, if this client job id was accepted before.
@@ -1484,12 +1617,13 @@ impl Jobs {
                 request.client_job_id
             ))
             .await;
-        let mut gate = self.0.gate.lock().await;
+        let gate = self.0.gate.lock().await;
         // Meanwhile the same job may have been accepted, or the engines changed.
         if let Some(answer) = accepted()? {
             return Ok(answer);
         }
-        let binding = binding()?;
+        let declared = binding;
+        let binding = declared()?;
         let engine = binding.engine;
         if request
             .decision_id
@@ -1502,7 +1636,8 @@ impl Jobs {
             return Err(field_error("invalid_params", "decision_id"));
         }
         self.check_privacy(&request.kind, engine.local)?;
-        self.room_for(&request.kind)?;
+        let place = self.take_place(&request.kind)?;
+        drop(gate);
         let budget = &self.0.budget;
         let mut id = uuid::Uuid::new_v4().to_string();
         // A local engine costs nothing, so its job belongs to no spending decision.
@@ -1526,7 +1661,6 @@ impl Jobs {
             let current_estimate = self.0.estimator.as_ref().map_or(Ok(None), |source| {
                 source.estimate(&engine, &request, decoded_duration_ms)
             })?;
-            drop(gate);
             let mut caller = attribution.caller.clone();
             let until = Instant::now() + budget::SUBMIT_WAIT;
             loop {
@@ -1563,6 +1697,8 @@ impl Jobs {
                     check.await
                 };
                 if let Ok(Approval::Allowed(Some(hold))) = &verdict {
+                    // The guard returns the hold until the job row owns it.
+                    // If the process crashes before then, Spending Tracker expires it.
                     reservation = Some(budget.reservation(Some(hold.clone())));
                 }
                 let now = self.0.clock.now_ms();
@@ -1599,18 +1735,6 @@ impl Jobs {
                 }
                 break;
             }
-            gate = self.0.gate.lock().await;
-            if let Some(answer) = accepted()? {
-                return Ok(answer);
-            }
-            self.check_privacy(&request.kind, engine.local)?;
-            // A permission can use up the person's approval. Don't lose it
-            // because another job took the last slot while the owner answered.
-            if let Err(error) = self.room_for(&request.kind) {
-                if budget_id.is_none() || error.code != "queue_full" {
-                    return Err(error);
-                }
-            }
         }
         let admit = async {
             if engine.local {
@@ -1634,19 +1758,54 @@ impl Jobs {
             };
             Ok(Some(answer))
         };
-        let admission = match admit.await {
+        let mut admission = match admit.await {
             Ok(admission) => admission,
             Err(error) => {
+                drop(place);
                 if let Some(reservation) = reservation {
-                    reservation.release().await;
+                    let _ = tokio::spawn(reservation.release()).await;
                 }
-                return Err(error);
+                return Err(if self.0.stopping.load(Ordering::Acquire) {
+                    refusal("lane_paused", true)
+                } else {
+                    error
+                });
             }
         };
+        let mut uncommitted = UncommittedAdmission {
+            jobs: self,
+            tool: tool.map(|(call, _)| call),
+            id: admission.as_ref().map(|grant| grant.admission.id.clone()),
+        };
+        let mut gate = self.0.gate.lock().await;
+        if admission
+            .as_ref()
+            .is_some_and(|grant| self.0.clock.now_ms() >= grant.pin.admission_valid_until_ms)
+            && !self.0.stopping.load(Ordering::Acquire)
+        {
+            // Routing may have renewed the same id while the submit waited for
+            // this gate. Looking up the current pin must not hold up the lane.
+            drop(gate);
+            let latest = if let Some((call, _)) = tool {
+                call.routing().live_admission(&id).await
+            } else {
+                self.0.routing.live_admission(&id).await
+            };
+            if let Ok(latest) = latest {
+                if uncommitted.id.as_ref() == Some(&latest.admission.id) {
+                    admission = Some(latest);
+                }
+            }
+            gate = self.0.gate.lock().await;
+        }
         let now = self.0.clock.now_ms();
         let deadline = request
             .deadline_ms
             .map(|duration| i64::try_from(now.saturating_add(duration)).unwrap_or(i64::MAX));
+        let hold_id = reservation
+            .as_ref()
+            .and_then(budget::Reservation::hold)
+            .map(Hold::to_stored);
         let persist = || -> Result<(), Refusal> {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             let tx = store.transaction().map_err(db)?;
@@ -1669,10 +1828,6 @@ impl Jobs {
             } else {
                 None
             };
-            let hold_id = reservation
-                .as_ref()
-                .and_then(budget::Reservation::hold)
-                .map(Hold::to_stored);
             let device = caller.as_ref().and_then(|caller| caller.device.as_ref());
             let purpose = caller.as_ref().and_then(|caller| caller.purpose.as_ref());
             tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id,budget_question,caller_purpose) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13,?14,?15)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), device.map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id, question, purpose.map(|purpose| purpose.as_str())]).map_err(db)?;
@@ -1696,38 +1851,58 @@ impl Jobs {
             }
             Ok(())
         };
-        let persisted = if let Some((call, _)) = tool {
-            call.while_open(persist)
-        } else {
-            persist()
-        };
-        if let Err(error) = persisted {
-            if let Some(reservation) = reservation {
-                reservation.release().await;
+        let persisted = (|| {
+            if let Some(answer) = accepted()? {
+                return Ok(answer);
             }
-            if let Some(admission) = admission {
-                // No job survived the refusal, but routing already allocated a
-                // pin. Routing owns delivery retries under this stable event id.
-                let release = release_request(&admission.admission.id, now);
-                if let Some((call, _)) = tool {
-                    let _ = call.routing().enqueue_release(release);
-                } else {
-                    let _ = self.0.routing.account_observe(release).await;
-                }
+            if self.0.stopping.load(Ordering::Acquire) {
+                return Err(refusal("lane_paused", true));
             }
-            return Err(error);
-        }
-        if let Some(reservation) = reservation {
-            reservation.commit();
-        }
-        // Persistence is the acceptance boundary. A subsequent lifecycle failure
-        // must not become a submit refusal, which promises that nothing was written.
-        let _ = self.refresh();
+            let current = declared()?;
+            if current.account_provider != binding.account_provider
+                || current.engine.local != engine.local
+            {
+                return Err(field_error("unsupported", "model"));
+            }
+            self.check_privacy(&request.kind, current.engine.local)?;
+            if admission
+                .as_ref()
+                .is_some_and(|grant| now >= grant.pin.admission_valid_until_ms)
+            {
+                return Err(refusal("admission_lapsed", true));
+            }
+            if let Some((call, _)) = tool {
+                call.while_open(persist)?;
+            } else {
+                persist()?;
+            }
+            uncommitted.id.take();
+            if let Some(reservation) = reservation.take() {
+                reservation.commit();
+            }
+            let _ = self.refresh();
+            Ok(SubmitAnswer::new(id.clone()))
+        })();
+        drop(place);
         drop(gate);
+        let answer = match persisted {
+            Ok(answer) => answer,
+            Err(error) => {
+                let releasing = uncommitted.release();
+                if let Some(reservation) = reservation {
+                    let _ = tokio::spawn(reservation.release()).await;
+                }
+                if let Some(releasing) = releasing {
+                    let _ = releasing.await;
+                }
+                return Err(error);
+            }
+        };
+        drop(_turn);
         // An execution failure after acceptance belongs to the job, never to a
         // submit refusal which would falsely promise that nothing was persisted.
         let _ = self.dispatch().await;
-        Ok(SubmitAnswer::new(id))
+        Ok(answer)
     }
 }
 
@@ -1885,32 +2060,32 @@ impl JobService for Jobs {
         let gate = self.0.gate.lock().await;
         // Only the job's owner may cancel it.
         self.status_of(principal, &request.job_id)?;
-        if self
+        let changed = self
             .terminal(&request.job_id, "cancelled", None, None)
-            .await?
-        {
+            .await?;
+        if changed {
             self.stop_task(&request.job_id).await?;
         }
         // An attempt ends its job without the gate, so it can have been first.
         let answer = self.status_of(principal, &request.job_id)?;
         drop(gate);
         let _ = self.dispatch().await;
+        if changed {
+            self.release_unused_budget(&request.job_id).await?;
+        }
         Ok(CancelAnswer::new(answer.status))
     }
 
     async fn startup(&self) -> Result<(), Refusal> {
-        let _gate = self.0.gate.lock().await;
+        let gate = self.0.gate.lock().await;
         let void = {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             store.unfinished_is_void().map_err(db)?
         };
         let now = self.0.clock.now_ms();
         if self.0.budget.enabled() {
-            {
-                let store = self.0.store.lock().map_err(|_| storage())?;
-                pending_budget::expire(&store, self.0.clock.now_ms())?;
-            }
-            self.release_terminal_holds().await?;
+            let store = self.0.store.lock().map_err(|_| storage())?;
+            pending_budget::expire(&store, now)?;
         }
         for row in self.live()? {
             if row.status == "queued" && !row.tool_job && void.is_none() {
@@ -1951,7 +2126,10 @@ impl JobService for Jobs {
             self.sync_objects(&work).await?;
         }
         self.sync_tool_outputs().await?;
-        self.refresh()
+        self.refresh()?;
+        drop(gate);
+        // The module reconciles routing before dispatching recovered jobs.
+        self.release_terminal_holds().await
     }
 
     async fn settle(&self) -> Result<(), Refusal> {
@@ -2046,26 +2224,26 @@ impl JobService for Jobs {
         // already shows capacity. Still dispatch: this callback consumes the
         // wakeup that was armed before the clock advanced to that edge.
         if now_ms <= self.0.clock.now_ms() {
-            if self.0.budget.enabled() {
+            let retry = if self.0.budget.enabled() {
                 let _gate = self.0.gate.lock().await;
                 {
                     let store = self.0.store.lock().map_err(|_| storage())?;
                     pending_budget::expire(&store, now_ms)?;
                 }
-                let retry = {
-                    let mut due = self
-                        .0
-                        .next_budget_release_ms
-                        .lock()
-                        .map_err(|_| storage())?;
-                    due.take_if(|due| *due <= now_ms).is_some()
-                };
-                if retry {
-                    self.release_terminal_holds().await?;
-                }
-            }
+                self.0
+                    .next_budget_release_ms
+                    .lock()
+                    .map_err(|_| storage())?
+                    .take_if(|due| *due <= now_ms)
+                    .is_some()
+            } else {
+                false
+            };
             self.dispatch().await?;
             self.sweep_if_due(now_ms).await?;
+            if retry {
+                self.release_terminal_holds().await?;
+            }
         }
         Ok(())
     }
@@ -2076,6 +2254,9 @@ impl JobService for Jobs {
         let gate = self.0.gate.lock().await;
         self.0.stopping.store(true, Ordering::Release);
         let tasks = std::mem::take(&mut *self.0.tasks.lock().map_err(|_| storage())?);
+        let mut releases =
+            std::mem::take(&mut *self.0.budget_releases.lock().map_err(|_| storage())?);
+        releases.abort_all();
         for task in tasks.values() {
             task.handle.abort();
         }
@@ -2085,6 +2266,7 @@ impl JobService for Jobs {
                 return Err(storage());
             }
         }
+        releases.shutdown().await;
         Ok(())
     }
 }

@@ -15,6 +15,8 @@ struct Tracker {
     releases: Mutex<Vec<String>>,
     released: Notify,
     replaced: AtomicBool,
+    verdict_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    release_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl Tracker {
@@ -31,6 +33,10 @@ impl budget::Owner for Tracker {
         _: Option<&Hold>,
     ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.asked.lock().unwrap().push(request);
+        let held = self.verdict_answer.lock().unwrap().take();
+        if let Some(held) = held {
+            held.await.unwrap();
+        }
         self.answers
             .lock()
             .unwrap()
@@ -62,6 +68,10 @@ impl budget::Owner for Tracker {
         }
         self.releases.lock().unwrap().push(hold.id.clone());
         self.released.notify_one();
+        let held = self.release_answer.lock().unwrap().take();
+        if let Some(held) = held {
+            held.await.unwrap();
+        }
         Ok(ReleaseReply::new(true))
     }
 }
@@ -277,6 +287,34 @@ async fn a_hold_that_comes_after_the_jobs_end_is_given_back_at_once() {
     tracker.released.notified().await;
     assert_eq!(*tracker.releases.lock().unwrap(), ["late-hold"]);
     assert_eq!(money(&jobs, &id).1, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_owns_the_release_when_a_key_verdict_repeats_the_hold() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let folder = tempfile::tempdir().unwrap();
+    let tracker = Arc::new(Tracker::default());
+    tracker.next(Ok(Verdict::allow_with_hold("first-hold", HOUR_MS)));
+    let jobs = started(&f, &folder.path().join("media.sqlite"), &tracker);
+    let id = submit(&jobs).await;
+    let check = check(&jobs, &id);
+    tracker.next(Ok(Verdict::allow_with_hold("first-hold", HOUR_MS)));
+    let (respond, held) = tokio::sync::oneshot::channel();
+    *tracker.verdict_answer.lock().unwrap() = Some(held);
+    let mut asking = Box::pin(check.check("chosen-key"));
+    super::tool::pending(asking.as_mut()).await;
+
+    let (returned, held) = tokio::sync::oneshot::channel();
+    *tracker.release_answer.lock().unwrap() = Some(held);
+    let mut cancelling = Box::pin(jobs.cancel("alice", CancelRequest::new(id)));
+    super::tool::pending(cancelling.as_mut()).await;
+    assert_eq!(*tracker.releases.lock().unwrap(), ["first-hold"]);
+    respond.send(()).unwrap();
+    asking.await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(*tracker.releases.lock().unwrap(), ["first-hold"]);
+    returned.send(()).unwrap();
+    assert_eq!(cancelling.await.unwrap().status, JobStatus::Cancelled);
 }
 
 #[tokio::test]

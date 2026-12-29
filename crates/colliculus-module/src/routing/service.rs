@@ -636,10 +636,21 @@ impl Service {
             let id = id.clone();
             let job_id = row.request.conversation_key.clone();
             let failure = row.lapse_failure();
+            let grant = row.answer.clone();
+            let settings = self.settings.clone();
             // Job finalization may take the lane gate and hand a release back to us.
             // Keep the coordinator responsive during it.
             self.active.push(
                 async move {
+                    if matches!(
+                        work.admission_state(&job_id).await,
+                        Ok(AdmissionState::Missing)
+                    ) {
+                        // There is no job to fail. The coordinator owns this
+                        // release even if the late submit also hands it back.
+                        late_release(settings, grant).await;
+                        return Done::Lapsed(id, false);
+                    }
                     let ended = work.fail_admission(&job_id, failure).await;
                     if let Err(error) = &ended {
                         tracing::warn!(
