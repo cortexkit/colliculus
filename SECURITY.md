@@ -58,8 +58,10 @@ supervised by the local CortexKit daemon, in the user's own account.
   and other uploads are deleted about an hour after the job ends and they were
   last read. Texts and generated files are deleted 24 hours after the job ends,
   large files about an hour after they were last read. One line per job or call
-  stays for 30 days to account for its cost. Records of calls and dictation hold
-  no spoken text and are deleted after 30 days. Deleted content is overwritten
+  stays for 30 days to account for its cost. Dictation records hold no spoken
+  text. The record of an OpenAI or Gemini call holds its conversation during the
+  call and while delivery to the Fonso is pending. The records themselves are
+  deleted after 30 days. Deleted content is overwritten
   in the store. Something stays longer only while part of its work is
   unfinished, such as a cost line that Spending Tracker hasn't read yet.
 - **Calls.** A call key is short-lived and bound to one call. The permission to

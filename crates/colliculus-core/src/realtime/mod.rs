@@ -12,6 +12,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt};
 
 /// When a stored record ended, or NULL while it runs. SQLite uses the index
 /// only for a query that repeats its exact expression.
@@ -126,10 +127,53 @@ pub struct OpenaiLiveBinding {
     /// on, newest last, so a replayed request is never acted on twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<String>,
+    /// Conversation checkpoint, replaced by the end message when the call ends.
+    /// Older builds ignore it and drop it on their next write of this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<OpenaiLiveTranscript>,
     /// The end-of-call message still has to reach the Fonso. The record's
     /// [`EndMessage`] says what it is and how far it got.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transcript_pending: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpenaiLiveTranscript {
+    pub lines: Vec<OpenaiLiveLine>,
+    pub omitted: u64,
+    pub marks: BTreeMap<String, TranscriptMark>,
+    /// The send id the runner accepted for each hand-off, by hand-off number.
+    pub passed_on: BTreeMap<u64, String>,
+    pub person_start_ms: Option<u64>,
+    pub voice_start_ms: Option<u64>,
+}
+
+impl fmt::Debug for OpenaiLiveTranscript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenaiLiveTranscript")
+            .field("lines", &self.lines.len())
+            .field("omitted", &self.omitted)
+            .field("marks", &self.marks.len())
+            .field("passed_on", &self.passed_on.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenaiLiveLine {
+    pub voice: bool,
+    pub text: String,
+    pub end_ms: u64,
+    pub requests: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptMark {
+    Passed,
+    /// The delivery is pending or its outcome is unknown.
+    NotConfirmed,
+    NotPassed,
 }
 
 /// The most handled request ids an `openai_live` record keeps; older ones
@@ -194,6 +238,7 @@ pub enum OpenaiLiveDuty {
 pub enum OpenaiLiveChange<'a> {
     Usage(OpenaiLiveUsage),
     Delegation(&'a str),
+    Transcript(OpenaiLiveTranscript),
     Video(u64),
     /// A spend-hold extension: the usage match key of a first allowance
     /// that setup could not get, and a hold that the extension reserved.

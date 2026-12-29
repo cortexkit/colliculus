@@ -7,16 +7,13 @@
 //! it can be read.
 
 use super::{
+    checkpoint::Checkpoint,
     delegation::{self, Lookup},
-    end::EndTranscript,
     ending::{next_event, EndCause},
-    lines::Lines,
+    lines::speaker,
     text, LiveCall, Outbound,
 };
-use crate::realtime::{
-    calls::{front, Calls, KeyUse},
-    notice::Conversation,
-};
+use crate::realtime::calls::{front, Calls, KeyUse};
 use colliculus_core::{
     context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS},
     realtime::{OpenaiLiveChange, Record, Work},
@@ -61,6 +58,8 @@ const REJOIN_WINDOW: Duration = Duration::from_secs(10);
 const REPLAY_WINDOW: Duration = Duration::from_secs(3);
 /// The event ids remembered to drop replayed events.
 const SEEN_MAX: usize = 4_096;
+/// A changed line gets one final checkpoint, without writing again in silence.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 /// A person's line ends when nothing more is heard for this long.
 const LINE_GAP_MS: u64 = 1_500;
 /// The person's words kept for the next request; older words are dropped.
@@ -213,8 +212,9 @@ pub(super) struct Driver {
     outbox: mpsc::UnboundedSender<Outbound>,
     inbox: mpsc::UnboundedReceiver<Outbound>,
     transcript: Transcript,
-    /// Both sides' lines for the end-of-call transcript.
-    lines: Lines,
+    checkpoint_due: Option<Instant>,
+    next_checkpoint: Instant,
+    saving: Option<Task<()>>,
     delegations: HashSet<String>,
     /// Event ids already read, oldest first, so a replayed event is dropped.
     seen: HashSet<String>,
@@ -277,7 +277,9 @@ impl Driver {
             outbox,
             inbox,
             transcript: Transcript::default(),
-            lines: Lines::default(),
+            checkpoint_due: None,
+            next_checkpoint: Instant::now(),
+            saving: None,
             delegations,
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
@@ -359,6 +361,7 @@ impl Driver {
                     self.looked(request, lookup).await;
                     self.next_ask();
                 }
+                () = wait(&mut self.saving) => self.saving = None,
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     self.tick().await;
                 }
@@ -402,19 +405,7 @@ impl Driver {
             Some(error) if !matches!(cause, EndCause::Phone) => EndCause::Billing(error),
             _ => cause,
         };
-        let marks = std::mem::take(&mut *live.marks.lock().unwrap());
-        let transcript = self.lines.message(&marks).map(|message| {
-            let (lines, omitted) = self.lines.spoken();
-            let passed_on = live.passed_on.lock().unwrap().values().cloned().collect();
-            EndTranscript {
-                message,
-                conversation: Conversation {
-                    lines,
-                    omitted,
-                    passed_on,
-                },
-            }
-        });
+        let transcript = live.checkpoint.end_transcript();
         service
             .commit_openai_live_end(&record, &live.ending, &cause, settled, transcript)
             .await;
@@ -524,11 +515,27 @@ impl Driver {
             .then(|| self.windows.iter().map(|(_, until)| *until).min())
             .flatten();
         let refresh = self.refresh.is_none().then_some(self.refresh_at);
-        [gather, window, refresh].into_iter().flatten().min()
+        let checkpoint = self
+            .saving
+            .is_none()
+            .then_some(self.checkpoint_due)
+            .flatten();
+        [gather, window, refresh, checkpoint]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     async fn tick(&mut self) {
         let now = Instant::now();
+        if self.saving.is_none() && self.checkpoint_due.is_some_and(|due| now >= due) {
+            self.checkpoint_due = None;
+            self.next_checkpoint = now + CHECKPOINT_INTERVAL;
+            let save = Checkpoint::save_words(self.service.clone(), self.live.clone());
+            self.saving = Some(Box::pin(async move {
+                let _ = save.await;
+            }));
+        }
         self.gather().await;
         if !self.held.is_empty() {
             self.windows.retain(|(_, until)| *until > now);
@@ -588,24 +595,24 @@ impl Driver {
     /// Both sides' transcript deltas, for the end-of-call transcript and the
     /// silence timer.
     fn heard(&mut self, kind: &str, event: &Value) {
-        let voice = match kind {
-            "session.input_transcript.delta" => false,
-            "session.output_transcript.delta" => true,
-            _ => return,
-        };
+        let Some(voice) = speaker(kind) else { return };
         self.last_delta = Instant::now();
         if voice {
             self.billing = None;
         }
-        let Some(text) = event.get("delta").and_then(Value::as_str) else {
-            return;
-        };
-        let start_ms = event.get("start_ms").and_then(Value::as_u64).unwrap_or(0);
-        let end_ms = event
-            .get("end_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(start_ms);
-        self.lines.delta(voice, text, start_ms, end_ms);
+        if let Some(switched) = self.live.checkpoint.heard(voice, event) {
+            self.checkpoint_changed(switched);
+        }
+    }
+
+    fn checkpoint_changed(&mut self, switched: bool) {
+        let now = Instant::now();
+        if switched {
+            self.checkpoint_due = Some(now);
+        } else {
+            self.checkpoint_due
+                .get_or_insert(now.max(self.next_checkpoint));
+        }
     }
 
     fn storage_failed(&self, error: Refusal) {
@@ -671,7 +678,9 @@ impl Driver {
                     .await;
                 continue;
             }
-            self.lines.claim(&gather.id, gather.offset_ms);
+            if self.live.checkpoint.claim(&gather.id, gather.offset_ms) {
+                self.checkpoint_changed(false);
+            }
             self.requests.push_back(Request {
                 id: gather.id,
                 lines,
