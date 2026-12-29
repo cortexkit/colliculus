@@ -2054,10 +2054,15 @@ fn golden_catalog_entries() -> Vec<CatalogEngine> {
 }
 
 pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCatalog) {
+    use super::kling_catalog;
     use colliculus_engines::rows::request_url;
 
     let rows = compiled_rows().unwrap();
     let mut entries = golden_catalog_entries();
+    let kling_answer = kling_catalog::answer().await;
+    let CatalogValue::Entry(kling) = &kling_answer.value else {
+        panic!("expected a priced entry")
+    };
     for row in &rows {
         if let Some(entry) = entries
             .iter_mut()
@@ -2072,7 +2077,11 @@ pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCata
         } else {
             // An unpinned row only needs a scoped destination and its prices;
             // neither the startup fixture nor the wire test calls the vendor.
-            let wire_api = "https://engines.example".to_owned();
+            let wire_api = if row.engine.model == kling_catalog::MODEL {
+                kling.wire_api.clone().unwrap()
+            } else {
+                "https://engines.example".to_owned()
+            };
             entries.push(CatalogEngine {
                 provider: row.engine.provider.clone(),
                 model: row.engine.model.clone(),
@@ -2083,6 +2092,7 @@ pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCata
         }
     }
     let mut f = Fixture::from_catalog_fixture(rows, &entries);
+    f.source.set("fal", kling_catalog::MODEL, kling_answer);
     f.keys(
         entries
             .iter()
@@ -2114,6 +2124,38 @@ pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCata
         .collect();
     assert_eq!(cloud, f.facts().engines);
     (f.handler(declared.clone()), declared)
+}
+
+#[tokio::test]
+async fn media_catalog_offers_kling_start_picture_after_both_prices_arrive() {
+    use super::kling_catalog;
+
+    let row = kling_catalog::row();
+    let mut answer = kling_catalog::answer().await;
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        panic!("expected a priced entry")
+    };
+    let wire_api = entry.wire_api.clone().unwrap();
+    let base = CatalogEngine {
+        provider: "fal".into(),
+        model: kling_catalog::MODEL.into(),
+        url: colliculus_engines::rows::request_url(&wire_api, &row),
+        wire_api,
+        rate_keys: Vec::new(),
+    };
+    let f = Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&base));
+    f.keys(vec![base.host_allowed_key()]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert!(!declared
+        .facts
+        .engines
+        .iter()
+        .any(|e| e.model == kling_catalog::MODEL));
+
+    // A provider key can still cover the same model once catalog pricing arrives.
+    f.source.set("fal", kling_catalog::MODEL, answer);
+    let declared = f.sets.initialize().await.unwrap();
+    assert!(declared.facts.engines.contains(&row.engine));
 }
 
 /// Writes the media `role.describe` reply and the `routing/v1` declaration

@@ -560,6 +560,7 @@ impl EngineSets {
                 runnable.push(EngineBinding {
                     engine: row.engine.clone(),
                     account_provider: account_provider.into(),
+                    video_reference_count: row.video_reference_count,
                 });
                 if trial.is_none() {
                     untried.push(id);
@@ -885,3 +886,6 @@ mod tests;
 
 #[cfg(all(test, feature = "test-fakes"))]
 pub(super) use tests::fully_declared_handler;
+#[cfg(test)]
+#[path = "tests/kling_catalog.rs"]
+pub(super) mod kling_catalog;

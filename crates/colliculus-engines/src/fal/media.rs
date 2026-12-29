@@ -1,4 +1,7 @@
-use super::{queue::failure, Fal};
+use super::{
+    queue::{failure, gone, result_is_gone},
+    Fal,
+};
 use crate::engine::{
     common::Outcome,
     http::{bounded_bytes, https_url},
@@ -29,6 +32,9 @@ impl Fal {
             .send()
             .await
             .map_err(|_| Miss::lost(failure(Outcome::Unavailable)))?;
+        if result_is_gone(response.status()) {
+            return Err(gone().into());
+        }
         if response.status() != StatusCode::OK {
             return Err(Miss::from_status(
                 response.status(),

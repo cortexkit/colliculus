@@ -169,6 +169,7 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
         ("vendor_refused", "provider_refused"),
         ("vendor_aborted", "provider_answer_unusable"),
         ("vendor_cancelled", "provider_answer_unusable"),
+        ("vendor_result_gone", "provider_answer_unusable"),
         ("vendor_malformed_reply", "provider_answer_unusable"),
         ("invalid_output", "provider_answer_unusable"),
         ("engine_empty_result", "provider_answer_unusable"),

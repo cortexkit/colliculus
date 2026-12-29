@@ -48,7 +48,13 @@ impl Fal {
         let auth = common::auth_header(credential).map_err(|_| CancelError::Refused)?;
         let mut builder = self
             .request(method, url)
-            .header(&credential.auth.header, auth);
+            .header(&credential.auth.header, auth)
+            .header(
+                "X-Fal-Object-Lifecycle-Preference",
+                r#"{"expiration_duration_seconds": 604800}"#,
+            );
+        // Keep queue input and output storage enabled until result recovery
+        // after restart is verified with X-Fal-Store-IO disabled.
         if let Some(body) = body {
             builder = builder.json(body);
         }
@@ -122,6 +128,9 @@ impl Fal {
         if reply.status.is_success() {
             return Ok(reply);
         }
+        if result_is_gone(reply.status) {
+            return Err(gone().into());
+        }
         let failure = reply.failure(credential, false);
         Err(Miss::from_status(reply.status, &reply.headers, failure))
     }
@@ -140,6 +149,9 @@ impl Fal {
         // https://docs.fal.ai/documentation/model-apis/errors
         if reply.status == StatusCode::OK || has_failed || reply.body["detail"].is_array() {
             return Ok(reply);
+        }
+        if result_is_gone(reply.status) {
+            return Err(gone().into());
         }
         let failure = reply.failure(credential, true);
         Err(Miss::from_status(reply.status, &reply.headers, failure))
@@ -268,4 +280,16 @@ impl Reply {
 
 pub(super) fn failure(outcome: Outcome) -> EngineFailure {
     common::failure(outcome, None, None, FAILURE)
+}
+
+pub(super) fn result_is_gone(status: StatusCode) -> bool {
+    matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
+}
+
+pub(super) fn gone() -> EngineFailure {
+    EngineFailure::Passthrough(Failure::new(
+        "vendor_result_gone".into(),
+        RefusalClass::Permanent,
+        "The result is gone from fal. The provider may still have charged for it.".into(),
+    ))
 }

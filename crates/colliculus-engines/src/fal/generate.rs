@@ -9,6 +9,7 @@ use crate::{
     },
     rows::{price_selectors, Family},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
     jobs::{ImageInput, ImageOutput, JobInput, JobOutput, VideoInput},
@@ -74,29 +75,64 @@ fn flux(input: &ImageInput) -> Result<Generation, Refusal> {
     })
 }
 
-fn kling(input: &VideoInput) -> Result<Generation, Refusal> {
-    let ratio = input.aspect_ratio.as_deref().unwrap_or("16:9");
-    if !matches!(ratio, "16:9" | "9:16" | "1:1") {
-        return Err(invalid_request("input.aspect_ratio"));
-    }
+fn kling(
+    input: &VideoInput,
+    start_image: bool,
+    media: Option<&[u8]>,
+) -> Result<Generation, Refusal> {
     if input.resolution.is_some() {
         return Err(invalid_request("input.resolution"));
     }
     if !matches!(input.format.as_deref(), None | Some("video/mp4")) {
         return Err(invalid_request("input.format"));
     }
-    if input
-        .references
-        .as_ref()
-        .is_some_and(|references| !references.is_empty())
-    {
+    let references = input.references.as_deref().unwrap_or_default();
+    if references.len() != usize::from(start_image) {
+        if start_image {
+            return Err(Refusal::new(
+                "invalid_params".into(),
+                "This model requires exactly one start picture".into(),
+                RefusalDetail::new(RefusalClass::Permanent)
+                    .with_members([("field".into(), json!("input.references"))].into()),
+            ));
+        }
         return Err(invalid_request("input.references"));
     }
+    let mut body = json!({
+        "prompt": input.prompt, "duration": input.duration_s.to_string(),
+        "generate_audio": input.audio.unwrap_or(false),
+    });
+    if let [picture] = references {
+        if input.aspect_ratio.is_some() {
+            return Err(invalid_request("input.aspect_ratio"));
+        }
+        if !matches!(
+            picture.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ) {
+            return Err(invalid_request("input.references[0].mime"));
+        }
+        // A saved queue job only needs its ticket, not the input bytes. A new job
+        // sends the picture in the request so it never needs a public upload URL.
+        if let Some(bytes) = media {
+            if bytes.is_empty() || u64::try_from(bytes.len()).ok() != Some(picture.bytes) {
+                return Err(invalid_request("input.references[0]"));
+            }
+            body["start_image_url"] = json!(format!(
+                "data:{};base64,{}",
+                picture.mime,
+                STANDARD.encode(bytes)
+            ));
+        }
+    } else {
+        let ratio = input.aspect_ratio.as_deref().unwrap_or("16:9");
+        if !matches!(ratio, "16:9" | "9:16" | "1:1") {
+            return Err(invalid_request("input.aspect_ratio"));
+        }
+        body["aspect_ratio"] = json!(ratio);
+    }
     Ok(Generation {
-        body: json!({
-            "prompt": input.prompt, "duration": input.duration_s.to_string(),
-            "aspect_ratio": ratio, "generate_audio": input.audio.unwrap_or(false),
-        }),
+        body,
         result_url: "/video/url",
         mime: "video/mp4",
         cap: VIDEO_BYTES,
@@ -112,7 +148,18 @@ impl Fal {
     ) -> Result<EngineReport, Refusal> {
         let generation = match &request.request.input {
             JobInput::Image(input) => flux(input)?,
-            JobInput::Video(input) => kling(input)?,
+            JobInput::Video(input) => {
+                let resumed = request
+                    .vendor_job
+                    .as_ref()
+                    .and_then(|job| job.saved())
+                    .is_some();
+                kling(
+                    input,
+                    self.start_image,
+                    (!resumed).then_some(request.media.as_slice()),
+                )?
+            }
             _ => return Err(invalid_request("input")),
         };
         let credential = request.credential.ok_or_else(|| {

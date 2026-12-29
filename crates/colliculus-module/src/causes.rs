@@ -208,6 +208,7 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
             "vendor_malformed_reply"
             | "vendor_aborted"
             | "vendor_cancelled"
+            | "vendor_result_gone"
             | "invalid_output"
             | "engine_empty_result",
             _,
@@ -427,6 +428,7 @@ fn started(
             | "vendor_malformed_reply"
             | "vendor_aborted"
             | "vendor_cancelled"
+            | "vendor_result_gone"
             | "engine_empty_result"
             | "invalid_output",
         ) => Progress::Attempted,

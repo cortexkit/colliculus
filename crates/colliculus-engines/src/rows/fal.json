@@ -45,5 +45,22 @@
     "family": "fal",
     "path": "fal-ai/kling-video/v3/pro/text-to-video",
     "rate_keys": ["rate.output_video.per_second.audio.off", "rate.output_video.per_second.audio.on"]
+  },
+  {
+    "kind": "video",
+    "provider": "fal",
+    "model": "fal-ai/kling-video/v3/pro/image-to-video",
+    "local": false,
+    "formats": ["video/mp4"],
+    "reference_formats": ["image/png", "image/jpeg", "image/webp"],
+    "video_reference_count": 1,
+    "max_input_bytes": 10485760,
+    "audio": true,
+    "max_duration_ms": 15000,
+    "min_duration_s": 3,
+    "latency_class": "batch",
+    "family": "fal",
+    "path": "fal-ai/kling-video/v3/pro/image-to-video",
+    "rate_keys": ["rate.output_video.per_second.audio.off", "rate.output_video.per_second.audio.on"]
   }
 ]

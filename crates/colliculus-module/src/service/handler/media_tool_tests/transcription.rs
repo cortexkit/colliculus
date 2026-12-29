@@ -8,7 +8,7 @@ use cortexkit_role_media::{
 };
 
 pub(super) const OWN: &str = "art_0000000000000030";
-const FOREIGN: &str = "art_0000000000000031";
+pub(super) const FOREIGN: &str = "art_0000000000000031";
 const PROJECT: &str = "art_0000000000000032";
 const PCM: &str = "audio/L16;rate=16000;channels=1";
 const PEER_RANGE_MAX: u64 = 1_048_576;

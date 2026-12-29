@@ -1,9 +1,10 @@
 use super::*;
-use crate::engine::visual::fixture_mp4;
+use crate::engine::{visual::fixture_mp4, VendorJob};
 use cortexkit_role_media::jobs::{check_image_output, check_video_output};
 
 const FLUX: &str = "blackforestlabs/flux-3/text-to-image";
 const KLING: &str = "fal-ai/kling-video/v3/pro/text-to-video";
+const KLING_IMAGE: &str = "fal-ai/kling-video/v3/pro/image-to-video";
 const FILE: &str = "/files/visual";
 const JPEG: &[u8] = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x02\x01\x01\x11\0\xff\xd9";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01";
@@ -69,6 +70,10 @@ async fn uploaded_body(server: &MockServer, model: &str) -> Value {
         ]
     );
     assert!(calls[..4].iter().all(is_authenticated));
+    assert!(calls[..4].iter().all(|request| {
+        request.headers["x-fal-object-lifecycle-preference"]
+            == r#"{"expiration_duration_seconds": 604800}"#
+    }));
     assert!(!calls[4].headers.contains_key("authorization"));
     serde_json::from_slice(&calls[0].body).unwrap()
 }
@@ -282,4 +287,66 @@ async fn visual_adapters_refuse_unsupported_inputs_before_send() {
         );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn kling_image_adapters_require_one_picture_even_without_job_admission() {
+    let server = MockServer::start().await;
+    let adapter = adapter(&server).with_start_image(true);
+    let picture =
+        json!({"mime":"image/png","bytes":1,"sha256":"a".repeat(64),"object_id":"fixture-picture"});
+    for (references, aspect_ratio, code, field) in [
+        (
+            Value::Null,
+            Value::Null,
+            "invalid_params",
+            "input.references",
+        ),
+        (
+            json!([picture.clone(), picture.clone()]),
+            Value::Null,
+            "invalid_params",
+            "input.references",
+        ),
+        (
+            json!([picture]),
+            json!("1:1"),
+            "invalid_request",
+            "input.aspect_ratio",
+        ),
+    ] {
+        let refusal = adapter.run(generation(KLING_IMAGE, Kind::Video, json!({
+            "prompt":"a fern", "duration_s":5, "references":references, "aspect_ratio":aspect_ratio,
+        }))).await.unwrap_err();
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.detail.members["field"], field);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_fal_queue_result_is_terminal_after_restart() {
+    let server = MockServer::start().await;
+    mock_reply(&server, "GET", STATUS, 410, json!({})).await;
+    let saved = json!({
+        "id":"fixture-fal-order", "ask":format!("{ORIGIN}{STATUS}"), "result":format!("{ORIGIN}{RESULT}"),
+    });
+    let request = generation(KLING_IMAGE, Kind::Video, json!({
+        "prompt":"a fern", "duration_s":5, "references":[{
+            "mime":"image/png", "bytes":1, "sha256":"a".repeat(64), "object_id":"fixture-picture",
+        }],
+    })).with_vendor_job(VendorJob::new(Some(saved.to_string()), |_| Ok(())));
+    let report = adapter(&server)
+        .with_start_image(true)
+        .run(request)
+        .await
+        .unwrap();
+    let Err(EngineFailure::Passthrough(failure)) = report.outcome else {
+        panic!("expected a terminal expiry")
+    };
+    assert_eq!(failure.code, "vendor_result_gone");
+    assert!(failure.message.contains("result is gone"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "GET");
 }

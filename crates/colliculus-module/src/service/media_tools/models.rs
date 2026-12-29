@@ -14,7 +14,10 @@ use serde_json::{Map, Value};
 
 use crate::{budget::engine_row, catalog::CatalogEntry};
 
-use super::pricing::{quote, PriceQuote};
+use super::{
+    pricing::{quote, PriceQuote},
+    start_image,
+};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Model {
@@ -32,6 +35,8 @@ pub(crate) struct Model {
     /// The kinds of file that a transcription model reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     formats: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_image: Option<start_image::Limits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     typical_output: Option<TypicalOutput>,
     #[serde(flatten)]
@@ -70,6 +75,16 @@ pub(crate) fn list(
             } else {
                 catalog_entry(&engine.provider, &choice.model).filter(|entry| !entry.decommissioned)
             };
+            let start_image =
+                row.and_then(|row| start_image::Limits::for_engine(&row.engine, &choice.facts));
+            if let Some(row) = row.filter(|_| start_image.is_some()) {
+                if entry
+                    .as_ref()
+                    .is_none_or(|entry| row.rate_keys.iter().any(|key| !entry.is_priced(key)))
+                {
+                    return None;
+                }
+            }
             let typical_output = row.and_then(|row| TypicalOutput::new(row, &choice.facts));
             let quote = row
                 .zip(entry.as_ref())
@@ -95,6 +110,7 @@ pub(crate) fn list(
                     None
                 },
                 formats: (*kind == Kind::Transcribe).then_some(engine.formats),
+                start_image,
                 typical_output,
                 quote,
             })
@@ -133,7 +149,8 @@ enum TypicalOutput {
     },
     Video {
         duration_s: u64,
-        aspect_ratio: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aspect_ratio: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         resolution: Option<String>,
         audio: bool,
@@ -209,7 +226,11 @@ impl TypicalOutput {
                 let usual = lengths.iter().find(|seconds| **seconds >= 5);
                 Self::Video {
                     duration_s: *usual.or(lengths.last())?,
-                    aspect_ratio: ratio(engine.aspect_ratios.as_ref()?.first()?)?,
+                    aspect_ratio: if row.video_reference_count.is_some() {
+                        None
+                    } else {
+                        Some(ratio(engine.aspect_ratios.as_ref()?.first()?)?)
+                    },
                     // Gemini Omni defaults to 720p even though it also offers 360p.
                     resolution: if row.family == Family::GeminiInteractions {
                         Some("720p".into())
@@ -254,9 +275,8 @@ impl TypicalOutput {
                 resolution,
                 audio,
             } => {
-                let mut input = VideoInput::new(String::new(), *duration_s)
-                    .with_aspect_ratio(aspect_ratio.clone())
-                    .with_audio(*audio);
+                let mut input = VideoInput::new(String::new(), *duration_s).with_audio(*audio);
+                input.aspect_ratio.clone_from(aspect_ratio);
                 input.resolution.clone_from(resolution);
                 (JobInput::Video(input), None)
             }
@@ -372,11 +392,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_listed_example_is_accepted_and_every_listed_length_and_no_other() {
+    #[tokio::test]
+    async fn every_listed_example_is_accepted_and_every_listed_length_and_no_other() {
         use crate::service::media_tools::{inputs::normalize, MediaKind};
+        use crate::service::sets::kling_catalog;
+        use colliculus_core::catalog::CatalogValue;
         use colliculus_engines::rows::compiled_rows;
 
+        let CatalogValue::Entry(kling) = kling_catalog::answer().await.value else {
+            panic!("expected catalog price")
+        };
         let mut examples = 0;
         for row in compiled_rows().unwrap() {
             let kind = match row.engine.kind {
@@ -386,14 +411,17 @@ mod tests {
                 Kind::Transcribe => MediaKind::Transcription,
                 _ => continue,
             };
-            let choices = answer(&row.engine.kind, &row.engine.provider, &row.engine.model);
+            let mut choices = answer(&row.engine.kind, &row.engine.provider, &row.engine.model);
+            if row.video_reference_count.is_some() {
+                choices.engines[0].facts = kling_catalog::limits();
+            }
             let facts = &choices.engines[0].facts;
             let models = list(
                 &choices,
                 &row.engine.kind,
                 MediaPrivacy::RemoteAllowed,
                 same,
-                |_, _| None,
+                |_, model| (model == kling_catalog::MODEL).then(|| kling.clone()),
             );
             let model = serde_json::to_value(&models[0]).unwrap();
             let mut args = json!({"provider":model["provider"], "model":model["model"]});
@@ -403,6 +431,18 @@ mod tests {
                 MediaKind::Image | MediaKind::Video => {
                     fields.insert("prompt".into(), json!("a fern"));
                     fields.extend(example.clone());
+                    if row.video_reference_count.is_some() {
+                        assert_eq!(
+                            model["start_image"],
+                            json!({
+                                "formats":["image/png","image/jpeg","image/webp"], "max_bytes":10485760,
+                                "min_width":300, "min_height":300, "min_ratio":0.4, "max_ratio":2.5,
+                            })
+                        );
+                        assert!(!example.contains_key("aspect_ratio"));
+                        assert_eq!(model["est_cost_nanos"], 560_000_000);
+                        fields.insert("start_image".into(), json!("art_fixture_picture"));
+                    }
                 }
                 MediaKind::Speech => {
                     let length = example["ascii_characters"].as_u64().unwrap() as usize;

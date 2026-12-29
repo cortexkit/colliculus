@@ -17,7 +17,8 @@ pub struct Fal {
     client: Client,
     timeout: Duration,
     poll_interval: Duration,
-    #[cfg(test)]
+    start_image: bool,
+    #[cfg(any(test, feature = "test-fakes"))]
     mock_origin: Option<Url>,
 }
 
@@ -33,7 +34,8 @@ impl Fal {
             client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(1),
-            #[cfg(test)]
+            start_image: false,
+            #[cfg(any(test, feature = "test-fakes"))]
             mock_origin: None,
         }
     }
@@ -43,9 +45,25 @@ impl Fal {
         self
     }
 
+    pub(crate) fn with_start_image(mut self, required: bool) -> Self {
+        self.start_image = required;
+        self
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn mock_for_row(row: &crate::rows::EngineRow, origin: &str) -> Self {
+        let origin = Url::parse(origin).expect("loopback test server URL");
+        assert_eq!(origin.host_str(), Some("127.0.0.1"));
+        Self {
+            mock_origin: Some(origin),
+            poll_interval: Duration::from_millis(10),
+            ..Self::new().with_start_image(row.video_reference_count == Some(1))
+        }
+    }
+
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
         // Check the production URL before routing test traffic to a loopback fake.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fakes"))]
         let url = match &self.mock_origin {
             Some(origin) => {
                 let mut local = origin.clone();

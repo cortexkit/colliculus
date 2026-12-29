@@ -41,6 +41,7 @@ pub(super) fn quote_task(
 ) -> Result<Option<PriceQuote>, PriceUnknown> {
     match input {
         Input::Job(input) => quote(entry, engine, input, None, count),
+        Input::VideoFromImage(input) => quote(entry, engine, &input.facts(), None, count),
         Input::Transcription(input) => quote(
             entry,
             engine,

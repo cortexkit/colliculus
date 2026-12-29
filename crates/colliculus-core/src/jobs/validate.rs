@@ -134,6 +134,17 @@ pub(super) fn matching(
             list_fact(&engine.qualities, input.quality.as_deref(), "input.quality")?;
         }
         (Kind::Video, JobInput::Video(input)) => {
+            let count = input.references.as_deref().unwrap_or_default().len();
+            if binding
+                .video_reference_count
+                .is_some_and(|required| count != required)
+                || (count != 0 && engine.reference_formats.as_ref().is_none_or(Vec::is_empty))
+            {
+                return Err(field_error("invalid_params", "input.references"));
+            }
+            if binding.video_reference_count.is_some() && input.aspect_ratio.is_some() {
+                return Err(field_error("invalid_params", "input.aspect_ratio"));
+            }
             output_format(&engine.formats, input.format.as_deref())?;
             if !engine.matches_aspect_ratio(input.aspect_ratio.as_deref()) {
                 return Err(unsupported("input.aspect_ratio"));
@@ -228,4 +239,55 @@ pub(super) fn inline(value: &MediaValue) -> Result<Vec<u8>, Refusal> {
     STANDARD
         .decode(value.data.as_deref().unwrap_or_default())
         .map_err(|_| field_error("invalid_params", "input.audio.data"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_role_media::{describe::LatencyClass, jobs::VideoInput};
+
+    #[test]
+    fn media_video_job_admission_requires_the_compiled_reference_count() {
+        let mut engine = Engine::new(
+            Kind::Video,
+            "fal".into(),
+            "fixture-video".into(),
+            false,
+            vec!["video/mp4".into()],
+            LatencyClass::Batch,
+        );
+        engine.reference_formats = Some(vec!["image/png".into()]);
+        let mut picture_model = EngineBinding::from(engine.clone());
+        picture_model.video_reference_count = Some(1);
+        engine.reference_formats = None;
+        let text_model = EngineBinding::from(engine);
+        let picture =
+            MediaValue::new("image/png".into(), 1, "a".repeat(64)).with_object_id("example".into());
+        let request = |count: Option<usize>, ratio: Option<String>| {
+            let mut input = VideoInput::new("A fern".into(), 5);
+            input.references = count.map(|count| vec![picture.clone(); count]);
+            input.aspect_ratio = ratio;
+            SubmitRequest::new(
+                "fixture-job".into(),
+                Kind::Video,
+                JobInput::Video(input),
+                "fixture-video".into(),
+            )
+        };
+        let error = |binding: &EngineBinding, input: SubmitRequest, field: &str| {
+            let refusal = matching(&input, std::slice::from_ref(binding)).unwrap_err();
+            assert_eq!(refusal.code, "invalid_params");
+            assert_eq!(refusal.detail.members["field"], field);
+        };
+        error(&picture_model, request(None, None), "input.references");
+        error(&picture_model, request(Some(0), None), "input.references");
+        error(&picture_model, request(Some(2), None), "input.references");
+        error(&text_model, request(Some(1), None), "input.references");
+        error(
+            &picture_model,
+            request(Some(1), Some("1:1".into())),
+            "input.aspect_ratio",
+        );
+        assert!(matching(&request(Some(1), None), &[picture_model]).is_ok());
+    }
 }

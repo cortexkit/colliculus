@@ -48,6 +48,7 @@ codes! {
     ScopeUnavailable => ("scope_unavailable", "The Fonso session is unavailable.", false),
     EngineFailed => ("engine_failed", "The media engine could not complete the request.", false),
     ResultNotSaved => ("result_not_saved", "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. Ask before you try again.", false),
+    ResultGone => ("vendor_result_gone", "The result is gone from the provider. The provider may still have charged for it. Ask before you try again.", false),
     Interrupted => ("interrupted", "Voice and Media restarted or stopped while the provider was making this. The provider may still charge for it. Ask before you try again.", false),
     NotStarted => ("ended_before_start", "Voice and Media was updated or restarted before this began. Nothing was spent. Ask again.", false),
     ModelWithdrawn => ("model_withdrawn", "This model isn't offered any more. List the models and choose another.", false),

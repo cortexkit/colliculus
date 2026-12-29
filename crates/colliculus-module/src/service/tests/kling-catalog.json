@@ -1,0 +1,96 @@
+{
+  "request": {
+    "arguments": {
+      "model_id": "fal-ai/kling-video/v3/pro/image-to-video",
+      "provider_id": "fal"
+    },
+    "name": "catalog.get"
+  },
+  "response": {
+    "catalog_version": 0,
+    "curated": [
+      {
+        "auth_methods": [
+          "apikey"
+        ],
+        "model": "fal/fal-ai/kling-video/v3/pro/image-to-video",
+        "review_by_ms": 1803686400000,
+        "source_ref": "Read 2026-12-29. https://fal.ai/models/fal-ai/kling-video/v3/pro/image-to-video/llms.txt: \"For every second of video you generated, you will be charged **$0.112** (audio off) or **$0.168** (audio on), if voice control is used while generating audio you will be charged **$0.196**.\" The audio-on price excludes voice control. A prompt or storyboard accompanies the required `start_image_url`: \"At least 300 × 300 px.\" and \"Aspect ratio 0.4–2.5.\" These describe the picture, not selectable output ratios. Duration in seconds: \"Options: `\"3\"`, `\"4\"`, `\"5\"`, `\"6\"`, `\"7\"`, `\"8\"`, `\"9\"`, `\"10\"`, `\"11\"`, `\"12\"`, `\"13\"`, `\"14\"`, `\"15\"`\". `generate_audio`: \"Whether to generate native audio for the video.\" The example output lists `\"content_type\":\"video/mp4\"`."
+      }
+    ],
+    "models": {
+      "fal/fal-ai/kling-video/v3/pro/image-to-video": {
+        "capability.input_modalities": [
+          "text",
+          "image"
+        ],
+        "capability.output_audio": true,
+        "capability.output_formats": [
+          "mp4"
+        ],
+        "capability.output_modalities": [
+          "video"
+        ],
+        "existence": "present",
+        "limit.output_duration_min_ms": 3000,
+        "limit.output_duration_ms": 15000,
+        "model.name": "Kling Video v3 Image to Video [Pro]",
+        "model.type": "video",
+        "rate.output_video.per_second.audio.off": {
+          "currency": "USD",
+          "exponent": 3,
+          "increment": {
+            "kind": "unknown"
+          },
+          "minimum_quantity": {
+            "kind": "unknown"
+          },
+          "per": 1,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "stated"
+          },
+          "units": 112
+        },
+        "rate.output_video.per_second.audio.on": {
+          "currency": "USD",
+          "exponent": 3,
+          "increment": {
+            "kind": "unknown"
+          },
+          "minimum_quantity": {
+            "kind": "unknown"
+          },
+          "per": 1,
+          "state": "priced",
+          "unit_provenance": {
+            "kind": "stated"
+          },
+          "units": 168
+        },
+        "wire.api": {
+          "from": "curated",
+          "value": "https://queue.fal.run"
+        }
+      }
+    },
+    "resolved_at_ms": -1,
+    "source": "models.dev",
+    "wire_corrections": [
+      {
+        "established_at_ms": 1797120000000,
+        "established_by": "fusiform",
+        "field": "wire.api",
+        "model": "fal-ai/kling-video/v3/pro/image-to-video",
+        "provider": "fal",
+        "review_by_ms": 1802304000000,
+        "source_ref": {
+          "commit": "accessed 2026-12-13",
+          "file": "https://docs.fal.ai/model-apis/model-endpoints/queue#submit-a-request",
+          "repo": "https://docs.fal.ai"
+        },
+        "withheld": false
+      }
+    ]
+  }
+}

@@ -24,7 +24,7 @@ const GUIDE_ID: &str = "tool-colliculus-media-v1";
 /// optional argument or a removed one. Raise the major when an argument that
 /// stays is renamed, becomes required, or changes its type or meaning; calls
 /// from chats that hold the old definition are then refused.
-const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+const VERSION: ToolVersion = ToolVersion::new(1, 1, 0);
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
@@ -107,7 +107,7 @@ fn schema_for(transcription_enabled: bool) -> Value {
             "duration_s":{"type":"integer","minimum":1},
             "audio":{"type":"boolean","default":false},
             "text":string(), "voice":string(),
-            "artifact_id":string(), "language":string(), "task_id":string(),
+            "artifact_id":string(), "language":string(), "task_id":string(), "start_image":string(),
         },
     })
 }
@@ -170,8 +170,8 @@ mod tests {
                 composition_digest(&definition).unwrap().as_str(),
             ),
             (
-                "1.0.0",
-                "3fde36f089a08cc69b24dfee6c4811dba7da15c6ac228cde49bfbc1ce82f47a5"
+                "1.1.0",
+                "f160b355bddcc7bfc82d188e7eda8ed450c0d37396272ccaa7ba89d57b1ea685"
             )
         );
     }

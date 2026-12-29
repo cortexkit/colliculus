@@ -326,6 +326,7 @@ impl MediaTools {
             task.kind.kind(),
             match input {
                 Input::Job(input) => requirements(input),
+                Input::VideoFromImage(input) => requirements(&input.facts()),
                 Input::Transcription(input) => {
                     let engine = binding.engine;
                     let mut req = requirements(&input.facts());
@@ -748,7 +749,7 @@ impl MediaTools {
             Err(code) => return Ok(Submission::Stop(code)),
         };
         // A full lane refuses the job in any case, so it is asked before routing
-        // decides anything and before a recording is read and stored again.
+        // decides anything and before an artifact is read and stored again.
         if let Err(refusal) = lane.jobs.room_for(&task.kind.kind()) {
             return match refusal.code.as_str() {
                 "queue_full" | "lane_paused" => Ok(retry_refused(&refusal)),
@@ -768,6 +769,13 @@ impl MediaTools {
             .ok_or(ScopeError::Store(Code::InputUnavailable))?;
         let input = match input {
             Input::Job(input) => input,
+            Input::VideoFromImage(input) => match self
+                .reread_start_image(task, index, &input, &*lane.objects, deadline)
+                .await?
+            {
+                Ok(input) => input,
+                Err(code) => return Ok(Submission::Ended(PositionOutcome::Failed(code))),
+            },
             Input::Transcription(input) => match self
                 .reread_transcription(
                     task,
@@ -789,7 +797,7 @@ impl MediaTools {
         } else {
             None
         };
-        // Reading the recording and asking routing can take a while.
+        // Reading the artifact and asking routing can take a while.
         if self.clock.now_ms() >= deadline {
             return Ok(Submission::Ended(PositionOutcome::Failed(
                 Code::DeadlineExceeded,
@@ -945,6 +953,13 @@ fn requirements(input: &JobInput) -> MediaRequirements {
             req.engine.format.clone_from(&video.format);
             req.output_duration_ms = Some(video.duration_s.saturating_mul(1000));
             req.audio = video.audio;
+            if let Some(references) = &video.references {
+                req.engine.input_bytes = Some(
+                    references
+                        .iter()
+                        .fold(0u64, |total, file| total.saturating_add(file.bytes)),
+                );
+            }
         }
         JobInput::Synthesize(speech) => {
             req.engine.voice = (!speech.voice.is_empty()).then(|| speech.voice.clone());
@@ -2095,6 +2110,7 @@ mod tests {
         let binding = EngineBinding {
             engine: row.engine.clone(),
             account_provider: task.provider.clone(),
+            video_reference_count: row.video_reference_count,
         };
         *f.bindings.write().unwrap() = vec![binding];
         assert!(tools.binding(&task).is_ok());
