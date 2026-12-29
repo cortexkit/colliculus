@@ -570,3 +570,66 @@ fn a_refusal_with_causes_is_treated_as_the_one_without() {
         assert_eq!(json!(new), json!(old), "{name}");
     }
 }
+
+struct Recorded(Value);
+
+#[async_trait]
+impl PeerTransport for Recorded {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        assert_eq!(
+            json!({"method": method, "params": params}),
+            self.0["request"]
+        );
+        let reply = &self.0["reply"];
+        if reply.get("code").is_some() {
+            return Err(PeerError::Refused(reply.clone()));
+        }
+        Ok(serde_json::to_vec(reply).unwrap())
+    }
+}
+
+/// Only the grant gives another key; each refusal ends the search with the first
+/// key's own answer.
+#[tokio::test]
+async fn routings_recorded_answers_about_another_key_are_read() {
+    use colliculus_core::routing::other_key::{ask, Replacement};
+
+    macro_rules! pair {
+        ($name:literal) => {
+            (
+                $name,
+                include_str!(concat!(
+                    "../../../test-vectors/striatum-media-other-key-v1-pretag/",
+                    $name,
+                    ".json"
+                )),
+            )
+        };
+    }
+    for (name, recorded) in [
+        pair!("grant"),
+        pair!("exhausted"),
+        pair!("unknown"),
+        pair!("invalid-limited-keys"),
+        pair!("invalid-admission-id"),
+    ] {
+        let recorded: Value = serde_json::from_str(recorded).unwrap();
+        let question: AccountForRequest =
+            serde_json::from_value(recorded["request"]["params"].clone()).unwrap();
+        let client = RoutingClient::new(Arc::new(Recorded(recorded)));
+        let answer = ask(&client, question.clone()).await;
+        assert_eq!(answer.is_some(), name == "grant", "{name}");
+        if let Some(grant) = answer {
+            let search = Replacement {
+                current_id: "original".into(),
+                limited_keys: vec!["opaque-media".into()],
+                until: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                can_release: true,
+                progress: None,
+            };
+            let valid_until = grant.pin.admission_valid_until_ms;
+            assert!(search.accepts(&question, &grant, valid_until - 1));
+            assert!(!search.accepts(&question, &grant, valid_until));
+        }
+    }
+}
