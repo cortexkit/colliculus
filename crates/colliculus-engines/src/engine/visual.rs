@@ -30,6 +30,16 @@ pub(crate) fn billed(role: MeasurementRole, unit: Unit, quantity: u64) -> Measur
 /// The image as inline media with the size from its own header. None if the bytes
 /// aren't an image of the type the vendor named.
 pub(crate) fn decoded_image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
+    let (width, height) = image_dimensions(mime, bytes)?;
+    Some(
+        common::inline_media(mime, bytes)
+            .with_width(width)
+            .with_height(height),
+    )
+}
+
+/// Read dimensions only after confirming the bytes match the stated image format.
+pub fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u64, u64)> {
     // The library only looks at the first bytes of a file to name its type, and
     // then reads the size from a fixed place, whatever stands there.
     let (expected, has_size) = match mime {
@@ -53,11 +63,7 @@ pub(crate) fn decoded_image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
         return None;
     }
     let size = imagesize::blob_size(bytes).ok()?;
-    (size.width > 0 && size.height > 0).then(|| {
-        common::inline_media(mime, bytes)
-            .with_width(size.width as u64)
-            .with_height(size.height as u64)
-    })
+    (size.width > 0 && size.height > 0).then_some((size.width as u64, size.height as u64))
 }
 
 pub(crate) fn video_output(bytes: &[u8]) -> Option<JobOutput> {

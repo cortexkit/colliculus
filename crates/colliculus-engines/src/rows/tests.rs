@@ -937,12 +937,24 @@ async fn a_clip_length_that_a_model_does_not_make_is_refused_before_anything_is_
             assert_eq!(refusal.code, "invalid_request");
             assert_eq!(refusal.detail.members["field"], "input.duration_s");
         }
-        clips.insert(row.engine.provider.as_str(), lengths);
+        let name = if row.engine.provider == "fal" {
+            row.engine.model.as_str()
+        } else {
+            row.engine.provider.as_str()
+        };
+        assert!(clips.insert(name, lengths).is_none());
     }
     assert_eq!(
         clips,
         BTreeMap::from([
-            ("fal", (3..=15).collect()),
+            (
+                "fal-ai/kling-video/v3/pro/image-to-video",
+                (3..=15).collect()
+            ),
+            (
+                "fal-ai/kling-video/v3/pro/text-to-video",
+                (3..=15).collect()
+            ),
             ("google", (3..=15).collect()),
             ("ltx", vec![6, 8, 10]),
             ("replicate", (5..=7).collect()),
@@ -986,6 +998,7 @@ fn only_jobs_that_a_provider_is_asked_about_set_their_own_time_limit() {
             "bfl image 10",
             "bria image 10",
             "fal image 10",
+            "fal video 30",
             "fal video 30",
             "google video 30",
             "ideogram image 10",

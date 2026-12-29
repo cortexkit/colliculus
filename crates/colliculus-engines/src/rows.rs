@@ -209,6 +209,9 @@ pub struct EngineRow {
     /// between its shortest and its longest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durations_s: Option<Vec<u64>>,
+    /// An exact count required by the adapter, not part of the wire declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_reference_count: Option<usize>,
     #[serde(default)]
     pub knobs: FamilyKnobs,
 }
@@ -256,7 +259,11 @@ impl EngineRow {
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
             Family::GeminiLive | Family::OpenaiLive => Arc::new(crate::engine::StubEngine),
-            Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
+            Family::Fal => Arc::new(
+                Fal::new()
+                    .with_start_image(self.video_reference_count == Some(1))
+                    .with_timeout(timeout),
+            ),
             Family::Replicate => Arc::new(Replicate::new().with_timeout(timeout)),
             Family::Speechmatics => Arc::new(Speechmatics::new().with_timeout(timeout)),
             Family::Revai => Arc::new(RevAi::new().with_timeout(timeout)),
@@ -449,6 +456,22 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
         if row.rate_keys.is_empty() {
             return Err("engine has no rate keys".into());
         }
+        if row.video_reference_count.is_some()
+            && (row.family != Family::Fal
+                || row.engine.kind != Kind::Video
+                || row.video_reference_count != Some(1)
+                || row.engine.aspect_ratios.is_some()
+                || row
+                    .engine
+                    .reference_formats
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+                || row.engine.max_input_bytes.is_none())
+        {
+            return Err(
+                "a video start picture needs formats and a byte limit, not aspect ratios".into(),
+            );
+        }
         if row.path.starts_with('/')
             || row.path.contains([':', '?', '#', '\\'])
             || row.path.contains("//")
@@ -499,6 +522,7 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
             rate_keys: vec!["rate.input_audio.per_second".into()],
             min_duration_s: None,
             durations_s: None,
+            video_reference_count: None,
             knobs: FamilyKnobs::default(),
         })
         .collect();

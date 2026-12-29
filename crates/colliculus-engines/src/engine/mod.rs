@@ -29,6 +29,7 @@ pub use descriptor::{
     KeyDescriptor,
 };
 pub use polled::VendorJob;
+pub use visual::image_dimensions;
 
 #[cfg(feature = "test-fakes")]
 pub mod fake;
