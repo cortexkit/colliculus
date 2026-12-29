@@ -6,8 +6,9 @@ use crate::{
     service::Handler,
 };
 use colliculus_core::{
-    budget::{self, LiveHold},
+    budget::{self, LiveHold, LiveKeyCheck},
     jobs::PendingKey,
+    routing::other_key,
 };
 use colliculus_engines::engine::EngineFailure;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
@@ -209,15 +210,34 @@ impl Streams {
             }
             self.permit_send(run.trust_id.as_deref()).await?;
             if let Some(hold) = &mut run.budget_hold {
-                let remaining = admission
-                    .pin
-                    .admission_valid_until_ms
-                    .saturating_sub(self.inputs.clock.now_ms());
-                let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
-                let checked = hold
-                    .check_key_until(&admission.account.credential_id, until)
-                    .await;
-                checked.map_err(|limit| budget::refusal(&limit, self.inputs.clock.now_ms()))?;
+                let until = hold.key_check_deadline();
+                let routing = &self.inputs.routing;
+                let clock = self.inputs.clock.as_ref();
+                other_key::check(
+                    &mut LiveKeyCheck(hold, clock),
+                    routing.as_ref(),
+                    clock,
+                    &mut admission,
+                    until,
+                    |replacement| {
+                        super::super::observations::take_replacement(
+                            &self.inputs,
+                            request.clone(),
+                            replacement,
+                            |task| self.spawn(task),
+                        )
+                    },
+                    |old, can_release, until| {
+                        super::super::observations::retire_unused(
+                            &self.inputs,
+                            old,
+                            can_release,
+                            until,
+                            |task| self.spawn(task),
+                        )
+                    },
+                )
+                .await?;
             }
             let credential = self
                 .inputs

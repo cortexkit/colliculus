@@ -663,6 +663,161 @@ async fn with_several_keys_dictation_asks_about_the_chosen_one_before_anything_i
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_other_key_dictation_uses_only_the_replacement() {
+    let fake = Fake::new([
+        Verdict::allow(),
+        Verdict::Refuse {
+            limit: key_limit("invented-credential"),
+        },
+        Verdict::allow_with_hold("moving-hold", 500_000),
+    ]);
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), fake.client());
+    f.peers.several_keys.store(true, Ordering::SeqCst);
+    f.peers.other_key.store(true, Ordering::SeqCst);
+    let mut call = f.open().await;
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    f.streams.shutdown().await;
+    let record = f
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.usage.credential_ref.as_deref(),
+        Some("second-reference")
+    );
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2]["credential_id"], "second-reference");
+    assert_eq!(asked[0]["request_id"], asked[2]["request_id"]);
+    assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 1);
+    let calls = f.peers.calls.lock().unwrap();
+    let initial = &calls
+        .iter()
+        .find(|(method, _)| method == "admit")
+        .unwrap()
+        .1;
+    let unused: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "release")
+        .collect();
+    assert_eq!(unused.len(), 1);
+    assert_eq!(unused[0].1["admission_id"], initial["admission_id"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_other_key_dictation_stops_on_exhaustion_wider_limit_or_pending() {
+    use crate::budget::tests::OtherKeyDenial as Denial;
+    let mut baseline = None;
+    for (offered, denial) in Denial::CASES {
+        let script =
+            std::iter::once(Verdict::allow()).chain(denial.verdicts("invented-credential"));
+        let fake = Fake::new(script);
+        let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), fake.client());
+        f.peers.several_keys.store(true, Ordering::SeqCst);
+        f.peers.other_key.store(offered, Ordering::SeqCst);
+        let mut call = f
+            .streams
+            .open("direct", f.request(), &f.lane, Attribution::default())
+            .unwrap();
+        let error = (&mut call.answer).await.unwrap().unwrap_err();
+        let (routes, checks) = denial.questions(offered);
+        assert_eq!(
+            f.peers
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "admit")
+                .count(),
+            routes
+        );
+        assert_eq!(fake.asked().len(), checks + 1);
+        match (offered, denial) {
+            (false, _) => baseline = Some(serde_json::to_vec(&error).unwrap()),
+            (true, Denial::Exhausted) => {
+                assert_eq!(Some(serde_json::to_vec(&error).unwrap()), baseline)
+            }
+            (_, Denial::Wider) => assert_eq!(error.detail.members["limit"]["scope"], "overall"),
+            (_, Denial::Pending) => assert_eq!(error.detail.members["card_id"], "fixture-card"),
+        }
+        assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+        f.streams.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_other_key_dictation_hangup_gives_back_a_late_grant() {
+    let fake = Fake::new([
+        Verdict::allow(),
+        Verdict::Refuse {
+            limit: key_limit("invented-credential"),
+        },
+    ]);
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), fake.client());
+    let gate = Arc::new(Notify::new());
+    f.peers.several_keys.store(true, Ordering::SeqCst);
+    f.peers.other_key.store(true, Ordering::SeqCst);
+    *f.peers.other_key_gate.lock().unwrap() = Some(gate.clone());
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if let Some(id) = f
+                .peers
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(method, params)| method == "admit" && params["other_key"].is_object())
+                .map(|(_, params)| params["admission_id"].as_str().unwrap().to_owned())
+            {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    call.cancel();
+    assert_eq!(
+        (&mut call.answer).await.unwrap().unwrap_err().code,
+        "stream_closed"
+    );
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if f.peers
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, params)| method == "release" && params["admission_id"] == next)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fake.asked().len(), 2);
+    assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_limit_sample_astro_stream_uses_its_initial_match_key_after_extension() {
     let fake = Fake::new([
         Verdict::allow_with_hold("example-stream-hold", 500_000),

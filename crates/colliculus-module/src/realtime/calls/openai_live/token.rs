@@ -150,11 +150,14 @@ impl Calls {
                 AccountForRequest::new(&target.account_provider, MODEL, conversation, admission_id)
                     .with_decision_id(&request.decision_id)
                     .with_hold_wait_max_s(0);
-            let admission =
-                tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
-                    .await
-                    .map_err(|_| part_unavailable())??;
-            self.check_paying_key(&mut hold, &admission, input).await?;
+            let mut admission = tokio::time::timeout(
+                self.timeout(),
+                self.inputs.routing.account_for(route.clone()),
+            )
+            .await
+            .map_err(|_| part_unavailable())??;
+            self.check_paying_key(&mut hold, &mut admission, &route, input)
+                .await?;
             let now = self.now();
             let mut usage = UsageRecord::new(
                 record_id,

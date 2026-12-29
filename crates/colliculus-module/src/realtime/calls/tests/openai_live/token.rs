@@ -261,6 +261,7 @@ pub(in crate::realtime::calls::tests) struct LiveFixture {
     pub(super) display: RunnerFake,
     pub(in crate::realtime::calls::tests) inputs: Arc<RecordingContextInputs>,
     pub(in crate::realtime::calls::tests) routing: RecordingRoutingPeer,
+    routing_fake: Box<RoutingPeerFake>,
     pub(super) vault: Arc<RecordingVault>,
     pub(super) trust: Arc<crate::catalog::fake::ScriptedTrust>,
     entry: CatalogEntry,
@@ -322,6 +323,7 @@ impl LiveFixture {
         let store = Arc::new(Mutex::new(store));
         let clock = Arc::new(TestClock(AtomicU64::new(NOW)));
         let routing = RecordingRoutingPeer::new();
+        let routing_fake = RoutingPeerFake::new(routing.clone());
         routing.advance_clock(NOW);
         routing.set_admission_ttl_ms(TTL);
         let vault = Arc::new(RecordingVault::new());
@@ -354,7 +356,7 @@ impl LiveFixture {
         let mut calls = Calls::new(StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
-            routing: Arc::new(RoutingPeerFake::new(routing.clone()).client()),
+            routing: Arc::new(routing_fake.client()),
             vault: Arc::new(ScopedVault::new(vault.clone())),
             catalog: Arc::new(CatalogService::new(
                 store.clone(),
@@ -402,6 +404,7 @@ impl LiveFixture {
             calls: Arc::new(calls),
             lane,
             budget,
+            routing_fake: Box::new(routing_fake),
             clock,
             vendor,
             runner,
@@ -1227,6 +1230,82 @@ async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_i
         asked[2]["request_id"].as_str()
     );
     f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn budget_other_key_openai_uses_only_the_replacement() {
+    let f = LiveFixture::new(
+        BudgetFake::new([
+            allow(),
+            Verdict::Refuse {
+                limit: key_limit("fixture-credential"),
+            },
+            allow(),
+        ])
+        .with_several_keys(),
+    );
+    f.routing_fake.offer_other_key();
+    f.vault.allow_default_for("second-reference");
+    let req = request(Some(OFFER));
+    f.token(req.clone()).await.unwrap();
+    let record = f.record().unwrap();
+    assert_eq!(
+        record.usage.credential_ref.as_deref(),
+        Some("second-reference")
+    );
+    let asked = f.budget.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2]["credential_id"], "second-reference");
+    assert_eq!(asked[0]["request_id"], asked[2]["request_id"]);
+    let first = f
+        .routing
+        .calls()
+        .into_iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap()
+        .1;
+    until(|| f.routing_fake.unused_admissions().len() == 1).await;
+    assert_eq!(
+        f.routing_fake.unused_admissions(),
+        [first["admission_id"].as_str().unwrap()]
+    );
+    let reads = f.vault.calls();
+    assert!(!reads.is_empty());
+    assert!(reads.iter().all(|read| matches!(read,
+        crate::peers::fake::VaultCall::GetScoped { credential_id } if credential_id == "second-reference"
+    )));
+    assert_eq!(f.vendor.creates.lock().unwrap().len(), 1);
+    f.token(req).await.unwrap();
+    assert_eq!(f.budget.asked(), asked);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn budget_other_key_openai_stops_on_exhaustion_wider_limit_or_pending() {
+    use crate::budget::tests::OtherKeyDenial as Denial;
+    let mut baseline = None;
+    for (offered, denial) in Denial::CASES {
+        let script = std::iter::once(allow()).chain(denial.verdicts("fixture-credential"));
+        let f = LiveFixture::new(BudgetFake::new(script).with_several_keys());
+        if offered {
+            f.routing_fake.offer_other_key();
+        }
+        let error = f.token(request(Some(OFFER))).await.unwrap_err();
+        let (routes, checks) = denial.questions(offered);
+        assert_eq!(f.routes("route.account_for"), routes);
+        assert_eq!(f.budget.asked().len(), checks + 1);
+        match (offered, denial) {
+            (false, _) => baseline = Some(serde_json::to_vec(&error).unwrap()),
+            (true, Denial::Exhausted) => {
+                assert_eq!(Some(serde_json::to_vec(&error).unwrap()), baseline)
+            }
+            (_, Denial::Wider) => assert_eq!(error.detail.members["limit"]["scope"], "overall"),
+            (_, Denial::Pending) => assert_eq!(error.detail.members["card_id"], "fixture-card"),
+        }
+        assert!(f.vault.calls().is_empty());
+        assert!(f.vendor.creates.lock().unwrap().is_empty());
+        f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test]

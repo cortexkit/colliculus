@@ -64,8 +64,16 @@ impl GeminiLiveEngine for Vendor {
         assert_eq!(self.creates.fetch_add(1, Ordering::SeqCst), 0);
         let row = self.row();
         assert_eq!(self.lane.in_use(), 1);
-        assert_eq!(self.routing.calls().last().unwrap().0, "route.account_for");
-        assert_eq!(row.admission.account.credential_id, "fixture-credential");
+        let calls = self.routing.calls();
+        let (method, admission) = calls.last().unwrap();
+        assert_eq!(method, "route.account_for");
+        assert_eq!(admission["admission_id"], row.admission.admission.id);
+        let expected = if admission["other_key"].is_object() {
+            "second-reference"
+        } else {
+            "fixture-credential"
+        };
+        assert_eq!(row.admission.account.credential_id, expected);
         assert_eq!(row.usage.decision_id.as_deref(), Some("invented-decision"));
         assert!(row.usage.budget_request_id.is_some());
         assert_eq!(request.model, self.model);
@@ -671,6 +679,94 @@ async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_i
         asked[2]["request_id"].as_str()
     );
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn budget_other_key_gemini_uses_only_the_replacement() {
+    let budget = BudgetFake::new([
+        allow(),
+        Verdict::Refuse {
+            limit: key_limit("fixture-credential"),
+        },
+        allow(),
+    ])
+    .with_several_keys();
+    let f = TokenFixture::new(1, budget);
+    f.f.routing_fake.offer_other_key();
+    f.f.vault.allow_default_for("second-reference");
+    f.token(request()).await.unwrap();
+    assert_eq!(
+        f.vendor.row().usage.credential_ref.as_deref(),
+        Some("second-reference")
+    );
+    let asked = f.budget.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2]["credential_id"], "second-reference");
+    assert_eq!(asked[0]["request_id"], asked[2]["request_id"]);
+    let first =
+        f.f.routing
+            .calls()
+            .into_iter()
+            .find(|(method, _)| method == "route.account_for")
+            .unwrap()
+            .1;
+    until(|| f.f.routing_fake.unused_admissions().len() == 1).await;
+    assert_eq!(
+        f.f.routing_fake.unused_admissions(),
+        [first["admission_id"].as_str().unwrap()]
+    );
+    let reads = f.f.vault.calls();
+    assert!(!reads.is_empty());
+    assert!(reads.iter().all(|read| matches!(read,
+        crate::peers::fake::VaultCall::GetScoped { credential_id } if credential_id == "second-reference"
+    )));
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    f.token(request()).await.unwrap();
+    assert_eq!(f.budget.asked(), asked);
+    let calls = f.f.routing.calls();
+    let renew = calls
+        .iter()
+        .find(|(method, params)| method == "route.account_for" && params["mode"] == "renew")
+        .unwrap();
+    assert!(renew.1.get("other_key").is_none());
+    assert_eq!(
+        calls
+            .iter()
+            .filter(
+                |(method, params)| method == "route.account_for" && params["other_key"].is_object()
+            )
+            .count(),
+        1
+    );
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn budget_other_key_gemini_stops_on_exhaustion_wider_limit_or_pending() {
+    use crate::budget::tests::OtherKeyDenial as Denial;
+    let mut baseline = None;
+    for (offered, denial) in Denial::CASES {
+        let script = std::iter::once(allow()).chain(denial.verdicts("fixture-credential"));
+        let f = TokenFixture::new(1, BudgetFake::new(script).with_several_keys());
+        if offered {
+            f.f.routing_fake.offer_other_key();
+        }
+        let error = f.token(request()).await.unwrap_err();
+        let (routes, checks) = denial.questions(offered);
+        assert_eq!(count_route(&f.f.routing, "route.account_for"), routes);
+        assert_eq!(f.budget.asked().len(), checks + 1);
+        match (offered, denial) {
+            (false, _) => baseline = Some(serde_json::to_vec(&error).unwrap()),
+            (true, Denial::Exhausted) => {
+                assert_eq!(Some(serde_json::to_vec(&error).unwrap()), baseline)
+            }
+            (_, Denial::Wider) => assert_eq!(error.detail.members["limit"]["scope"], "overall"),
+            (_, Denial::Pending) => assert_eq!(error.detail.members["card_id"], "fixture-card"),
+        }
+        assert!(f.f.vault.calls().is_empty());
+        assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+        f.f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test]

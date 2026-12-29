@@ -18,7 +18,10 @@ use colliculus_core::{
     },
     objects::ObjectService,
     privacy::MediaRules,
-    routing::{RoutingService, REPORT_WAIT_MS},
+    routing::{
+        other_key::{self, Replacement, SearchStart},
+        RoutingService, REPORT_WAIT_MS,
+    },
     usage::UsageService,
 };
 use colliculus_engines::engine::{
@@ -656,7 +659,17 @@ impl AttemptRunner {
         // The lane releases tool admissions once, regardless of which path
         // moves the row to a terminal state.
         if value.tool.is_none() && !job.engine.local {
-            let admission = format!("{}/1", job.job_id);
+            let admission = match &value.admission_id {
+                Some(id) => id.clone(),
+                None => self
+                    .routing(None)
+                    .live_admission(&job.job_id)
+                    .await
+                    .map_or_else(
+                        |_| format!("{}/1", job.job_id),
+                        |answer| answer.admission.id,
+                    ),
+            };
             self.observe(
                 &job.job_id,
                 None,
@@ -1200,7 +1213,7 @@ impl AttemptRunner {
         let mut version = None;
         let mut invalid_key = None;
         if !job.engine.local {
-            let live = routing
+            let mut live = routing
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
@@ -1208,14 +1221,55 @@ impl AttemptRunner {
             // Only routing's answer tells which key pays, if there are several, and
             // that key may have a spending limit of its own.
             if let Some(check) = &job.key_check {
-                let remaining = live
-                    .pin
-                    .admission_valid_until_ms
-                    .saturating_sub(self.services.clock.now_ms());
-                let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
-                spend_allowed |= check
-                    .check_until(&live.account.credential_id, until)
-                    .await?;
+                let clock = self.services.clock.as_ref();
+                let now = tokio::time::Instant::now();
+                let mut start =
+                    SearchStart::from(now + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT);
+                if tool.is_none() {
+                    if let Some(progress) = routing.job_key_search(&live.admission.id).await {
+                        start.deadline = now
+                            + Duration::from_millis(
+                                progress.deadline_ms.saturating_sub(clock.now_ms()),
+                            );
+                        start.earlier = Some((progress.first_refusal, progress.limited_keys));
+                    }
+                }
+                let checked = other_key::check(
+                    &mut check.clone(),
+                    routing,
+                    clock,
+                    &mut live,
+                    start,
+                    |replacement: Replacement| {
+                        let tool = tool.as_ref();
+                        async move {
+                            if let Some(tool) = tool {
+                                let task = tool.clone();
+                                let previous = replacement.current_id.clone();
+                                tool.call()
+                                    .routing()
+                                    .replace_scoped_key(
+                                        replacement,
+                                        Box::new(move |grant| {
+                                            task.replace_admission(&previous, grant)
+                                        }),
+                                    )
+                                    .await
+                            } else {
+                                routing.replace_job_key(replacement).await
+                            }
+                        }
+                    },
+                    |_, _, _| std::future::ready(()),
+                )
+                .await;
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .get_mut(&job.job_id)
+                    .unwrap()
+                    .admission_id = Some(live.admission.id.clone());
+                spend_allowed |= checked?;
             }
             let key = self
                 .read_key(job, &live.account.credential_id, &request.url)
@@ -1252,10 +1306,7 @@ impl AttemptRunner {
                 .await
                 .map_err(outcome::refusal)?;
         }
-        let scoped_admission = admission
-            .as_ref()
-            .filter(|_| tool.is_some())
-            .map(|live| live.admission.id.clone());
+        let admission_id = admission.as_ref().map(|live| live.admission.id.clone());
         let record = started_record(job, started, admission.as_ref());
         {
             let mut pending = self.pending.lock().unwrap();
@@ -1263,10 +1314,10 @@ impl AttemptRunner {
             value.record = Some(record);
             value.record_version = version;
             value.invalid_key = invalid_key;
-            value.admission_id.clone_from(&scoped_admission);
+            value.admission_id.clone_from(&admission_id);
         }
         if admission.is_some() {
-            let id = scoped_admission.unwrap_or_else(|| format!("{}/1", job.job_id));
+            let id = admission_id.expect("a remote attempt has a routing admission");
             if !self
                 .observe(
                     &job.job_id,
@@ -1373,10 +1424,7 @@ impl AttemptRunner {
                 work.started_at_ms,
                 Some(&work.admission),
             ));
-            value.admission_id = value
-                .tool
-                .is_some()
-                .then(|| work.admission.admission.id.clone());
+            value.admission_id = Some(work.admission.admission.id.clone());
             value.tool.clone()
         };
         let engine = self.engines.get(&engine_key(job)).ok_or_else(|| {

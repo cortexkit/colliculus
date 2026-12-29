@@ -128,6 +128,13 @@ pub enum CheckRefusal {
     UnexpectedMediaVerdict,
 }
 
+impl CheckRefusal {
+    pub fn is_own_key_limit(&self, credential_id: &str) -> bool {
+        matches!(self, Self::Limit(reached)
+            if Verdict::Refuse { limit: reached.limit.clone() }.is_own_key_limit(credential_id))
+    }
+}
+
 pub const CHECK_UNAVAILABLE: &str = "spend_check_unavailable";
 pub const CHECK_UNAVAILABLE_MESSAGE: &str = "Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment.";
 const CARD_UNANSWERED_MESSAGE: &str =
@@ -1403,7 +1410,7 @@ impl LiveHold {
             .await
     }
 
-    fn key_check_deadline(&self) -> Instant {
+    pub fn key_check_deadline(&self) -> Instant {
         // Routing and context preparation may have used up the original wait.
         self.start_until.max(Instant::now() + LIVE_KEY_CHECK_WAIT)
     }
@@ -1675,6 +1682,30 @@ impl LiveHold {
     pub(crate) fn with_minute_estimate(mut self, estimate: Option<u64>) -> Self {
         self.minute_estimate = estimate;
         self
+    }
+}
+
+/// Turn a live refusal into its wire answer when it arrives. In particular,
+/// searching must not change the first refusal's relative retry time.
+pub struct LiveKeyCheck<'a>(pub &'a mut LiveHold, pub &'a dyn crate::clock::Clock);
+
+#[async_trait]
+impl crate::routing::other_key::PayingKeyCheck for LiveKeyCheck<'_> {
+    type Allowed = ();
+    type Error = Refusal;
+
+    async fn paying_key_check(
+        &mut self,
+        credential_id: &str,
+        until: Instant,
+    ) -> Result<(), crate::routing::other_key::KeyRefusal<Refusal>> {
+        self.0
+            .check_key_until(credential_id, until)
+            .await
+            .map_err(|error| crate::routing::other_key::KeyRefusal {
+                own_limit: error.is_own_key_limit(credential_id),
+                error: refusal(&error, self.1.now_ms()),
+            })
     }
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -50,6 +50,7 @@ pub enum VaultCall {
 struct State {
     calls: Vec<VaultCall>,
     replies: BTreeMap<String, VecDeque<VaultReply>>,
+    additional_credentials: BTreeSet<String>,
     listings: VecDeque<VaultListReply>,
     watches: VecDeque<VaultWatchReply>,
     default_descriptor: KeyDescriptor,
@@ -81,6 +82,13 @@ impl RecordingVault {
     }
     pub fn set_default_descriptor(&self, descriptor: KeyDescriptor) {
         self.0.lock().unwrap().default_descriptor = descriptor;
+    }
+    pub fn allow_default_for(&self, credential_id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .additional_credentials
+            .insert(credential_id.into());
     }
     pub fn script_list(&self, replies: Vec<VaultListReply>) {
         self.0.lock().unwrap().listings = replies.into();
@@ -114,7 +122,9 @@ impl KeySource for RecordingVault {
             script
                 .pop_front()
                 .unwrap_or(VaultReply::Error(CredentialErrorClass::CredentialAbsent))
-        } else if credential_id == "fixture-credential" {
+        } else if credential_id == "fixture-credential"
+            || state.additional_credentials.contains(credential_id)
+        {
             VaultReply::Described(ScopedCredential {
                 credential: ResolvedCredential::new(
                     uuid::Uuid::new_v4().as_bytes().to_vec(),

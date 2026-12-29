@@ -25,6 +25,9 @@ pub struct RoutingPeerFake {
     success: Arc<Mutex<(bool, FailureObservationBehavior)>>,
     fact_stream: Arc<AtomicBool>,
     admission_refusal: Arc<Mutex<Option<Value>>>,
+    other_key: Arc<AtomicBool>,
+    other_pins: Arc<Mutex<Vec<Value>>>,
+    unused_admissions: Arc<Mutex<Vec<String>>>,
     measurements: Arc<Mutex<(bool, FailureObservationBehavior)>>,
     measurement_started: Arc<tokio::sync::Notify>,
     measurement_finished: Arc<tokio::sync::Notify>,
@@ -39,6 +42,9 @@ impl RoutingPeerFake {
             success: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
             fact_stream: Arc::default(),
             admission_refusal: Arc::default(),
+            other_key: Arc::default(),
+            other_pins: Arc::default(),
+            unused_admissions: Arc::default(),
             measurements: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
             measurement_started: Arc::default(),
             measurement_finished: Arc::default(),
@@ -65,6 +71,12 @@ impl RoutingPeerFake {
     }
     pub fn refuse_admissions(&self, refusal: Value) {
         *self.admission_refusal.lock().unwrap() = Some(refusal);
+    }
+    pub fn offer_other_key(&self) {
+        self.other_key.store(true, Ordering::Release);
+    }
+    pub fn unused_admissions(&self) -> Vec<String> {
+        self.unused_admissions.lock().unwrap().clone()
     }
     pub fn declare_engine_measurements(&self, enabled: bool) {
         self.measurements.lock().unwrap().0 = enabled;
@@ -99,6 +111,14 @@ impl PeerTransport for RoutingPeerFake {
         let (measurements, measurement_behavior) = *self.measurements.lock().unwrap();
         if method == "role.describe" {
             let mut describe = RoleDescribe::new(vec![], false);
+            if self.other_key.load(Ordering::Acquire) {
+                describe = describe
+                    .with_capability("select_kind")
+                    .with_capability("select_media")
+                    .with_capability("media_other_key")
+                    .with_capability("account_release");
+                describe.ops.push("route.account_release".into());
+            }
             if success {
                 describe = describe.with_capability("account_observe_success");
             }
@@ -126,11 +146,47 @@ impl PeerTransport for RoutingPeerFake {
             }
             return reply_body(&describe).map_err(|_| PeerError::InvalidReply);
         }
+        if method == "route.account_release" && self.other_key.load(Ordering::Acquire) {
+            use cortexkit_role_routing::account_release::AccountReleaseAnswer;
+            let id = params["admission_id"].as_str().unwrap();
+            self.unused_admissions.lock().unwrap().push(id.into());
+            return reply_body(
+                &AccountReleaseAnswer::new(id)
+                    .with_state("active")
+                    .with_lease_ended(),
+            )
+            .map_err(|_| PeerError::InvalidReply);
+        }
         // Even refused and unanswered observations reach the recording peer, so retries stay visible.
         let result = self.peer.call(method, params.clone());
         if method == "route.account_for" {
             if let Some(refusal) = self.admission_refusal.lock().unwrap().clone() {
                 return Err(PeerError::Refused(refusal));
+            }
+            let replacing =
+                self.other_key.load(Ordering::Acquire) && params["other_key"].is_object();
+            let renewing_replacement = params["mode"] == "renew"
+                && self
+                    .other_pins
+                    .lock()
+                    .unwrap()
+                    .contains(&params["expected_pin"]);
+            if replacing {
+                let excluded = params["other_key"]["limited_keys"].as_array().unwrap();
+                if excluded.contains(&json!("second-reference")) {
+                    return Err(PeerError::Refused(
+                        json!({"code":"no_other_key","detail":{"keys_exhausted":true}}),
+                    ));
+                }
+            }
+            if replacing || renewing_replacement {
+                let mut answer = result.map_err(|_| PeerError::InvalidReply)?;
+                answer["account"]["credential_id"] = json!("second-reference");
+                self.other_pins.lock().unwrap().push(json!({
+                    "id": answer["pin"]["id"],
+                    "generation": answer["pin"]["generation"],
+                }));
+                return reply_body(&answer).map_err(|_| PeerError::InvalidReply);
             }
         }
         if method == "route.account_observe" && params["attempt_outcome"].is_object() {

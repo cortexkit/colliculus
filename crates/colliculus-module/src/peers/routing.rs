@@ -255,6 +255,15 @@ impl RoutingService for RoutingClient {
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         self.request("route.account_for", &request).await
     }
+    async fn account_release(
+        &self,
+        request: cortexkit_role_routing::account_release::AccountReleaseRequest,
+    ) -> Result<(), Refusal> {
+        use cortexkit_role_routing::{account_release, ops::ROUTE_ACCOUNT_RELEASE};
+        let answer = self.request(ROUTE_ACCOUNT_RELEASE, &request).await?;
+        account_release::check_account_release(&request, &answer)
+            .map_err(|_| routing_error(PeerError::InvalidReply))
+    }
     async fn account_observe(
         &self,
         request: AccountObserveRequest,

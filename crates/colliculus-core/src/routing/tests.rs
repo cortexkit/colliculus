@@ -41,6 +41,7 @@ struct Peer {
     granted: Mutex<Option<Value>>,
     /// Answers renewals with the last grant, but with this value at this place.
     other_renewal: Mutex<Option<(&'static str, &'static str)>>,
+    releases: Mutex<Vec<String>>,
 }
 
 fn peer_error(body: Option<Value>) -> Refusal {
@@ -82,16 +83,26 @@ impl RoutingService for Peer {
         }
         let result = self
             .recording
-            .call("route.account_for", serde_json::to_value(request).unwrap());
+            .call("route.account_for", serde_json::to_value(&request).unwrap());
         if self.silent_for.load(Ordering::Acquire) {
             return std::future::pending().await;
         }
         if self.unavailable_for.load(Ordering::Acquire) {
             return Err(peer_error(None));
         }
-        let answer = result.map_err(|error| peer_error(error.refusal))?;
+        let mut answer = result.map_err(|error| peer_error(error.refusal))?;
+        if request.other_key.is_some() {
+            answer["account"]["credential_id"] = json!("second-reference");
+        }
         *self.granted.lock().unwrap() = Some(answer.clone());
         Ok(serde_json::from_value(answer).unwrap())
+    }
+    async fn account_release(
+        &self,
+        request: cortexkit_role_routing::account_release::AccountReleaseRequest,
+    ) -> Result<(), Refusal> {
+        self.releases.lock().unwrap().push(request.admission_id);
+        Ok(())
     }
     async fn account_observe(
         &self,
@@ -123,6 +134,54 @@ impl RoutingService for Peer {
         }
         Ok(serde_json::from_value(answer).unwrap())
     }
+}
+
+#[tokio::test]
+async fn routing_other_key_survives_restart_in_both_job_and_routing_store() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    let old = f.routing.live_admission(&id).await.unwrap();
+    let first_refusal = Failure::new(
+        "spend_limit_reached".into(),
+        RefusalClass::Transient,
+        "first refusal".into(),
+    );
+    let limited_keys = vec![old.account.credential_id];
+    let deadline_ms = f.clock.now_ms() + 5_000;
+    let replacement = other_key::Replacement {
+        current_id: old.admission.id.clone(),
+        limited_keys: limited_keys.clone(),
+        until: tokio::time::Instant::now() + ADMISSION_ANSWER,
+        can_release: true,
+        progress: Some(Box::new(other_key::JobSearch {
+            first_refusal: first_refusal.clone(),
+            limited_keys: limited_keys.clone(),
+            deadline_ms,
+        })),
+    };
+    let next = f.routing.replace_job_key(replacement).await.unwrap();
+    assert_eq!(next.account.credential_id, "second-reference");
+    assert_eq!(*f.peer.releases.lock().unwrap(), [old.admission.id]);
+    f.restart().await;
+    assert_eq!(f.routing.live_admission(&id).await.unwrap(), next);
+    let resumed = f.routing.job_key_search(&next.admission.id).await.unwrap();
+    assert_eq!(resumed.first_refusal, first_refusal);
+    assert_eq!(resumed.limited_keys, limited_keys);
+    assert_eq!(resumed.deadline_ms, deadline_ms);
+    let persisted = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT admission FROM jobs WHERE id=?1", [&id], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<AccountForAnswer>(&persisted).unwrap(),
+        next
+    );
+    assert_eq!(f.peer.releases.lock().unwrap().len(), 1);
 }
 
 struct Fixture {

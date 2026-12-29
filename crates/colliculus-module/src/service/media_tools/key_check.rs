@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use colliculus_core::{
     budget::{Budget, Hold, OwnedId, Unanswered},
     jobs::KeyCheck,
+    routing::other_key::KeyRefusal,
 };
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_media::errors::{Failure, RefusalClass};
@@ -74,11 +75,11 @@ impl TaskKeyCheck {
 
 #[async_trait]
 impl KeyCheck for TaskKeyCheck {
-    async fn check_until(
+    async fn check_paying_key_until(
         &self,
         credential_id: &str,
         until: tokio::time::Instant,
-    ) -> Result<bool, Failure> {
+    ) -> Result<bool, KeyRefusal<Failure>> {
         if self.request.credential_id.as_deref() == Some(credential_id) {
             return Ok(false);
         }
@@ -88,11 +89,11 @@ impl KeyCheck for TaskKeyCheck {
             .tasks
             .get(&self.task_id)
             .map_err(|code| {
-                code.failure(if code == Code::DiskFull {
+                KeyRefusal::terminal(code.failure(if code == Code::DiskFull {
                     RefusalClass::Permanent
                 } else {
                     RefusalClass::Transient
-                })
+                }))
             })?
             .and_then(|task| task.hold_id);
         let expected_owner = hold.as_ref().map(|hold| hold.owner.as_str());
@@ -102,26 +103,37 @@ impl KeyCheck for TaskKeyCheck {
             .await;
         if matches!(answer, Err(Unanswered::OtherOwner)) {
             let failure = Code::SpendCheckUnavailable.failure(RefusalClass::Permanent);
-            return Err(failure
-                .with_detail([("reason".into(), Unanswered::OtherOwner.reason().into())].into()));
+            return Err(KeyRefusal::terminal(failure.with_detail(
+                [("reason".into(), Unanswered::OtherOwner.reason().into())].into(),
+            )));
         }
+        let own_limit = answer
+            .as_ref()
+            .is_ok_and(|answer| answer.reply.verdict.is_own_key_limit(credential_id));
         match Answer::from(answer) {
             Answer::Allow(Some(hold), expires_at_ms) => {
                 self.keep(hold, expires_at_ms).await.map_err(|code| {
-                    if code == Code::DiskFull {
+                    KeyRefusal::terminal(if code == Code::DiskFull {
                         code.failure(RefusalClass::Permanent)
                     } else {
                         Code::SpendCheckUnavailable.failure(RefusalClass::Transient)
-                    }
+                    })
                 })?
             }
             Answer::Allow(..) => {}
             Answer::Fail(Code::SpendingUnsettled) => {
                 // This question reuses the task's request ID: the task releases any hold it
                 // already knows, and a new hold from a lost reply expires at the Tracker.
-                return Err(Code::SpendingUnsettled.failure(RefusalClass::Transient));
+                return Err(KeyRefusal::terminal(
+                    Code::SpendingUnsettled.failure(RefusalClass::Transient),
+                ));
             }
-            Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),
+            Answer::Fail(code) => {
+                return Err(KeyRefusal {
+                    error: code.failure(RefusalClass::Permanent),
+                    own_limit,
+                })
+            }
             Answer::Wait { owner, .. } => {
                 // The person can only approve an order while it is waiting, not after it starts.
                 let _ = self
@@ -131,11 +143,15 @@ impl KeyCheck for TaskKeyCheck {
                         id: self.request.request_id.clone(),
                     })
                     .await;
-                return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Permanent));
+                return Err(KeyRefusal::terminal(
+                    Code::SpendCheckUnavailable.failure(RefusalClass::Permanent),
+                ));
             }
             Answer::Deferred(_) => {
                 // The task can try the position again without having sent anything.
-                return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Transient));
+                return Err(KeyRefusal::terminal(
+                    Code::SpendCheckUnavailable.failure(RefusalClass::Transient),
+                ));
             }
         }
         Ok(true)

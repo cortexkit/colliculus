@@ -1,17 +1,80 @@
 use super::StreamInputs;
 use colliculus_core::{
     realtime::{RealtimeStore, Record},
-    routing::{report_refusal, served_observation, ReportRefusal},
+    routing::{other_key, report_refusal, served_observation, ReportRefusal, REPORT_WAIT_MS},
 };
 use cortexkit_role_routing::{
-    account::AccountForAnswer,
+    account::{AccountForAnswer, AccountForRequest},
     observe::{AccountObserveRequest, ObserveKind},
 };
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{watch, Mutex};
+use tokio::{
+    sync::{oneshot, watch, Mutex},
+    time::Instant,
+};
 
 #[cfg(all(test, feature = "test-fakes"))]
 pub(super) mod fake;
+
+/// Keep listening through a caller hangup so a known but untaken grant can be
+/// returned. A grant with no readable answer is left to expire at routing.
+pub(super) fn take_replacement(
+    inputs: &StreamInputs,
+    route: AccountForRequest,
+    replacement: other_key::Replacement,
+    spawn: impl FnOnce(futures_util::future::BoxFuture<'static, ()>),
+) -> futures_util::future::BoxFuture<'static, Option<AccountForAnswer>> {
+    let routing = inputs.routing.clone();
+    let clock = inputs.clock.clone();
+    let can_release = replacement.can_release;
+    let (result, receive) = oneshot::channel();
+    spawn(Box::pin(async move {
+        let Some(grant) =
+            other_key::replace_live_key(routing.as_ref(), clock.as_ref(), &route, replacement)
+                .await
+        else {
+            return;
+        };
+        let unused = grant.admission.id.clone();
+        let (take, taken) = oneshot::channel();
+        if result.send((grant, take)).is_err() || taken.await.is_err() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(REPORT_WAIT_MS),
+                other_key::release(routing.as_ref(), can_release, &unused),
+            )
+            .await;
+        }
+    }));
+    Box::pin(async move {
+        let (grant, take) = receive.await.ok()?;
+        let _ = take.send(());
+        Some(grant)
+    })
+}
+
+/// Once a live setup takes a new admission, its old release belongs to the
+/// service even if the caller hangs up before it gets the answer.
+pub(super) fn retire_unused(
+    inputs: &StreamInputs,
+    old: AccountForAnswer,
+    can_release: bool,
+    until: Instant,
+    spawn: impl FnOnce(futures_util::future::BoxFuture<'static, ()>),
+) -> futures_util::future::BoxFuture<'static, ()> {
+    let routing = inputs.routing.clone();
+    let (done, wait) = oneshot::channel();
+    spawn(Box::pin(async move {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(REPORT_WAIT_MS),
+            other_key::release(routing.as_ref(), can_release, &old.admission.id),
+        )
+        .await;
+        let _ = done.send(());
+    }));
+    Box::pin(async move {
+        let _ = tokio::time::timeout_at(until, wait).await;
+    })
+}
 
 /// Owned inputs let tracked cleanup tasks outlive the media answer.
 pub(super) struct Observations {
