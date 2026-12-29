@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
+mod concurrency;
 mod key_check;
 mod measure;
 mod pending_price;
@@ -179,6 +180,7 @@ struct ControlledRunner {
     states: Mutex<HashMap<String, u8>>,
     changed: Notify,
     alive: AtomicUsize,
+    calls: AtomicUsize,
 }
 
 struct RunningGuard<'a>(&'a AtomicUsize);
@@ -207,6 +209,7 @@ impl ControlledRunner {
 #[async_trait]
 impl JobRunner for ControlledRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         persist_test_start(self.store.as_ref().unwrap(), &job.job_id);
         self.alive.fetch_add(1, Ordering::SeqCst);
         let _guard = RunningGuard(&self.alive);
