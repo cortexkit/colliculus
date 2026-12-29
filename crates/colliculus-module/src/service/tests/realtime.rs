@@ -199,18 +199,27 @@ async fn full_lane_refuses_stream_and_token_before_any_effect_and_health_names_c
     let stream = json!({"stream_id":"invented-stream", "model":"gpt-live-transcribe", "format":"audio/L16;rate=24000;channels=1"});
     assert_eq!(
         handler
-            .dispatch("owner", "media.stream_transcribe", Value::Null, None)
+            .dispatch(
+                "reserved:astrocyte",
+                "media.stream_transcribe",
+                Value::Null,
+                None
+            )
             .await
             .unwrap_err()
             .code,
         "invalid_params"
     );
-    for (op, params) in [
-        ("media.stream_transcribe", stream.clone()),
-        ("realtime.token", token("voice_front")),
+    for (principal, op, params) in [
+        (
+            "reserved:astrocyte",
+            "media.stream_transcribe",
+            stream.clone(),
+        ),
+        ("owner", "realtime.token", token("voice_front")),
     ] {
         let refusal = handler
-            .dispatch("owner", op, params, None)
+            .dispatch(principal, op, params, None)
             .await
             .unwrap_err();
         assert_eq!(refusal.code, "realtime_lane_full");
@@ -233,13 +242,13 @@ async fn full_lane_refuses_stream_and_token_before_any_effect_and_health_names_c
         .detail
         .unwrap()
         .contains("realtime lane in-use 0 limit 1"));
-    for (op, params) in [
-        ("media.stream_transcribe", stream),
-        ("realtime.token", token("voice_front")),
+    for (principal, op, params) in [
+        ("reserved:astrocyte", "media.stream_transcribe", stream),
+        ("owner", "realtime.token", token("voice_front")),
     ] {
         assert_eq!(
             handler
-                .dispatch("owner", op, params, None)
+                .dispatch(principal, op, params, None)
                 .await
                 .unwrap_err()
                 .code,
