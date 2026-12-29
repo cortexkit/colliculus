@@ -45,6 +45,44 @@ pub fn empty_services(fixtures: &Fixtures) -> Services {
     empty::services(fixtures)
 }
 
+// The kit names its two test callers without assigning a daemon route identity.
+fn dictation_principal(principal: &str) -> &str {
+    match principal {
+        "alice" => "reserved:alice",
+        "bob" => "reserved:bob",
+        _ => principal,
+    }
+}
+
+fn name_stream_usage_callers(reply: &mut Value) -> SubjectResult<()> {
+    let Some(entries) = reply
+        .get_mut("result")
+        .and_then(|result| result.get_mut("entries"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(record) = entry
+            .get_mut("record")
+            .filter(|record| record["stream_id"].is_string())
+        else {
+            continue;
+        };
+        match record["principal"].as_str() {
+            Some("reserved:alice") => record["principal"] = json!("alice"),
+            Some("reserved:bob") => record["principal"] = json!("bob"),
+            Some("alice" | "bob") => {
+                return Err(SubjectError::new(
+                    "stream usage did not name its registered caller",
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct PeerClock(Arc<RwLock<RoutingPeerFake>>);
 
@@ -105,6 +143,8 @@ pub struct Harness {
     orchestrated: Mutex<bool>,
     /// The model the kit runs its call cases on over `gemini_live`, if any.
     gemini_model: Option<LiveModel>,
+    /// The kit reads spilled dictation answers under the same caller it opened them as.
+    dictation_objects: Mutex<BTreeMap<String, String>>,
 }
 
 /// The orchestrator module whose voice replies the kit pushes.
@@ -193,6 +233,7 @@ impl Harness {
             instance: tokio::sync::Mutex::new(handler),
             orchestrated: Mutex::new(false),
             gemini_model: Some(LiveModel::Live1),
+            dictation_objects: Mutex::default(),
         })
     }
 
@@ -267,13 +308,33 @@ impl Harness {
         scope: Option<&subc_protocol::scope::ScopeStamp>,
         request: Request,
     ) -> SubjectResult<Value> {
+        let reads_its_dictation = request.method == "media.read"
+            && request.params["object_id"].as_str().is_some_and(|id| {
+                self.dictation_objects
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|owner| owner == principal)
+            });
+        let principal = if reads_its_dictation
+            || matches!(
+                request.method.as_str(),
+                "media.stream_transcribe" | "media.stream_audio"
+            ) {
+            dictation_principal(principal)
+        } else {
+            principal
+        };
         let body = serde_json::to_vec(&json!({"method":request.method, "params":request.params}))
             .map_err(setup_error)?;
         let handler = self.handler().await;
         let outcome = handler.request_as_scoped(principal, scope, &body).await;
         match outcome {
             HandlerOutcome::Response(bytes) => {
-                let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
+                let mut reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
+                if request.method == "usage.read" {
+                    name_stream_usage_callers(&mut reply)?;
+                }
                 if request.method == "realtime.token" {
                     self.fixtures
                         .live
@@ -327,12 +388,6 @@ pub fn run_case(name: &str) -> Outcome {
 /// of its own in place of Live 1.
 pub fn run_case_on_duplex(name: &str) -> Outcome {
     run_case_on(name, Some(LiveModel::Duplex1))
-}
-
-/// Run GPT Live by itself so a Gemini failure cannot prevent the media
-/// conformance runner from checking OpenAI.
-pub fn run_case_on_gpt_live(name: &str) -> Outcome {
-    run_case_on(name, None)
 }
 
 /// A fresh runtime enables Tokio time without replacing the kit's wall-clock polling.
@@ -389,6 +444,7 @@ impl MediaSubject for Harness {
     }
 
     async fn open_stream(&self, principal: &str, params: Value) -> SubjectResult<()> {
+        let principal = dictation_principal(principal);
         let request: cortexkit_role_media::streams::StreamRequest =
             serde_json::from_value(params).map_err(setup_error)?;
         let wait = self
@@ -453,7 +509,21 @@ impl MediaSubject for Harness {
         principal: &str,
         stream_id: &str,
     ) -> SubjectResult<cortexkit_role_media_conformance::subject::StreamObservation> {
-        self.fixtures.live.observe(principal, stream_id).await
+        let registered = dictation_principal(principal);
+        let observed = self.fixtures.live.observe(registered, stream_id).await?;
+        if registered != principal {
+            if let Some(id) = observed
+                .answer
+                .as_ref()
+                .and_then(|answer| answer["result"]["output_object"]["object_id"].as_str())
+            {
+                self.dictation_objects
+                    .lock()
+                    .unwrap()
+                    .insert(id.into(), principal.into());
+            }
+        }
+        Ok(observed)
     }
 
     async fn stream_audio_inputs(
@@ -461,10 +531,14 @@ impl MediaSubject for Harness {
         principal: &str,
         stream_id: &str,
     ) -> SubjectResult<Vec<Vec<u8>>> {
-        Ok(self.fixtures.live.audio(principal, stream_id))
+        Ok(self
+            .fixtures
+            .live
+            .audio(dictation_principal(principal), stream_id))
     }
 
     async fn close_stream(&self, principal: &str, stream_id: &str) -> SubjectResult<()> {
+        let principal = dictation_principal(principal);
         if let Some(observed) = self
             .fixtures
             .live

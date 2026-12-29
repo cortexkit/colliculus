@@ -5,6 +5,82 @@ use crate::budget::tests::{
 };
 use cortexkit_role_budget::Verdict;
 
+#[cfg(feature = "test-fakes")]
+#[tokio::test(start_paused = true)]
+async fn refused_dictation_leaves_no_state_or_peer_requests() {
+    use crate::{
+        describe::EngineCatalog,
+        service::{Handler, Services},
+    };
+
+    struct StartupOnly;
+    #[async_trait]
+    impl colliculus_core::jobs::JobService for StartupOnly {
+        async fn startup(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl colliculus_core::objects::ObjectService for StartupOnly {
+        async fn startup(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl colliculus_core::usage::UsageService for StartupOnly {
+        async fn startup(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+
+    let fake = Fake::new([Verdict::allow_with_hold("stream-hold", 500_000)]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let handler = Handler::with_realtime(
+        Services {
+            calls: None,
+            streams: Some(f.streams.clone()),
+            objects: Arc::new(StartupOnly),
+            jobs: Arc::new(StartupOnly),
+            usage: Arc::new(StartupOnly),
+            context: Arc::new(colliculus_core::context::StubContext),
+            routing: f.peers.clone(),
+            clock,
+        },
+        EngineCatalog::default(),
+        f.lane.clone(),
+        Arc::new(crate::realtime::UnavailableTokenChecks),
+    );
+    handler.recover().await.unwrap();
+    for (method, params) in [
+        (
+            "media.stream_audio",
+            json!({"stream_id":"invented-stream", "seq":0, "data":"AA=="}),
+        ),
+        ("media.stream_transcribe", json!(f.request())),
+    ] {
+        let body = serde_json::to_vec(&json!({"method":method, "params":params})).unwrap();
+        let result = handler.request_as("direct", &body).await;
+        assert!(
+            matches!(result, subc_client_rs::HandlerOutcome::ErrorWithDetail { ref code, .. } if code == "not_admitted"),
+            "{method} must refuse an unmarked direct route"
+        );
+        assert_eq!(f.lane.in_use(), 0);
+        assert!(f.streams.pending.lock().unwrap().is_empty());
+        assert!(f
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .is_none());
+        assert!(fake.asked().is_empty());
+        assert!(f.peers.calls.lock().unwrap().is_empty());
+        assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+    }
+    f.streams.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn spend_limit_full_dictation_lane_asks_for_no_money() {
     let fake = Fake::new([Verdict::allow_with_hold("stream-hold", 500_000)]);
