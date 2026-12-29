@@ -53,8 +53,9 @@ impl Fal {
                 "X-Fal-Object-Lifecycle-Preference",
                 r#"{"expiration_duration_seconds": 604800}"#,
             );
-        // Keep queue input and output storage enabled until result recovery
-        // after restart is verified with X-Fal-Store-IO disabled.
+        // Don't send X-Fal-Store-IO: 0. fal then forgets the result somewhere between
+        // 30 minutes and two hours after the end, so a computer that slept
+        // meanwhile would lose a video that was paid for.
         if let Some(body) = body {
             builder = builder.json(body);
         }
