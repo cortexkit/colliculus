@@ -17,6 +17,7 @@ use colliculus_core::realtime::{EndDelivery, EndMessage, EndSend, GeminiDuty, Op
 use cortexkit_role_llm_runner::{
     errors,
     send::{REASON_HOST_REFUSED, REASON_ROUTING_REFUSED, REASON_SESSION_MOVED},
+    user_commands::OUTCOME_UNKNOWN,
 };
 use cortexkit_role_media::handoff::hand_off_send_id;
 use cortexkit_role_tool_display::NoticeBody;
@@ -233,7 +234,9 @@ impl Calls {
                         self.send_end_message(front, record, message, &send, card_due)
                             .await
                     }
-                    Some(code @ errors::SCOPE_OWNER_MISMATCH) => Step::Over(code.to_owned()),
+                    Some(code @ (errors::SCOPE_OWNER_MISMATCH | OUTCOME_UNKNOWN)) => {
+                        Step::Over(code.to_owned())
+                    }
                     _ => Step::Waiting("no_answer"),
                 },
             };
@@ -281,6 +284,8 @@ impl Calls {
             Err(error) => match error.refusal_code() {
                 // The call's permission is over, and nothing brings it back.
                 Some(code @ errors::SCOPE_OWNER_MISMATCH) => Step::Over(code.to_owned()),
+                // The runner took this id before a restore. Another id could bring it twice.
+                Some(OUTCOME_UNKNOWN) => Step::Over(OUTCOME_UNKNOWN.to_owned()),
                 // The runner has a message under this id, or its answer was lost.
                 Some(errors::SEND_ID_REUSE) | None => Step::Waiting("no_answer"),
                 Some(code) => not_arrived(code.to_owned()),

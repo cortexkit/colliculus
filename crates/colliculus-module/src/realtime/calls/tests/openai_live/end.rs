@@ -1279,6 +1279,27 @@ async fn a_lost_answer_is_asked_for_by_the_same_id_before_anything_is_sent_again
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_that_the_runner_took_before_a_restore_is_never_sent_again() {
+    let took = || RunnerReply::Refused(json!({"code": "outcome_unknown"}));
+
+    let f = joined().await;
+    hung_up(&f, vec![took()]).await;
+    later(&f, DAY).await;
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 0));
+    finished(&f);
+    f.calls.shutdown().await;
+
+    let f = joined().await;
+    hung_up(&f, vec![RunnerReply::Unavailable]).await;
+    f.runner.script("session.send_status", vec![took()]);
+    later(&f, 5_000).await;
+    finished(&f);
+    later(&f, DAY).await;
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 1));
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_message_that_stays_on_its_way_is_asked_about_four_times_and_then_deleted() {
     let f = joined().await;
     hung_up(&f, vec![receipt("pending")]).await;

@@ -20,6 +20,7 @@ use cortexkit_role_llm_runner::{
         states, Delivery, SendReply, SendRequest, REASON_HOST_REFUSED, REASON_ROUTING_REFUSED,
         REASON_SESSION_MOVED, REASON_SPEND_LIMIT_REACHED,
     },
+    user_commands::OUTCOME_UNKNOWN,
 };
 use cortexkit_role_media::handoff::hand_off_message;
 use cortexkit_role_tool_display::NoticeBody;
@@ -135,6 +136,7 @@ pub(super) async fn send_transcript(
                     errors::SCOPE_OWNER_MISMATCH
                         | errors::SEND_ID_REUSE
                         | errors::SPEND_LIMIT_REACHED
+                        | OUTCOME_UNKNOWN
                 )
             }) =>
         {
@@ -260,6 +262,11 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
         let mut receipt: Option<SendReply> = None;
         loop {
             let sent = tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await;
+            // The runner took this id before its store was exchanged by a restore, and can't
+            // say what became of it. Under a new id the agent could get the words twice.
+            if matches!(&sent, Ok(Err(error)) if error.refusal_code() == Some(OUTCOME_UNKNOWN)) {
+                return terminal(&id, &target.agent, Outcome::Unknown, OUTCOME_UNKNOWN);
+            }
             // A session that is no longer the agent's head may refuse its messages.
             // The new head then gets the words, unless an earlier try whose reply
             // was lost has left them in the old one.
@@ -347,6 +354,9 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                         Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                             failed(&id, "unknown_send");
                             return terminal(&id, &target.agent, Outcome::Failed, "unknown_send");
+                        }
+                        Ok(Err(error)) if error.refusal_code() == Some(OUTCOME_UNKNOWN) => {
+                            return terminal(&id, &target.agent, Outcome::Unknown, OUTCOME_UNKNOWN);
                         }
                         _ => {}
                     }

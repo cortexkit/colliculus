@@ -594,16 +594,17 @@ async fn duplex_finds_the_answers_from_both_sessions_after_the_agent_moved() {
 #[tokio::test(start_paused = true)]
 async fn a_hand_off_that_may_have_arrived_in_the_old_session_is_not_sent_twice() {
     for gemini in [false, true] {
-        for (status, new_sends) in [
-            (receipt("pending"), 0),
-            (refused("unknown_send"), 1),
-            (RunnerReply::Unavailable, 0),
+        for (status, new_sends, known) in [
+            (receipt("pending"), 0, true),
+            (refused("unknown_send"), 1, true),
+            // After a restore the runner may only know that it once took the id.
+            (refused("outcome_unknown"), 0, false),
+            (RunnerReply::Unavailable, 0, false),
         ] {
             let lost_then_refused = std::iter::once(RunnerReply::Unavailable)
                 .chain((0..40).map(|_| refused("scope_owner_mismatch")))
                 .collect();
             let call = moving(gemini, lost_then_refused).await;
-            let known = !matches!(status, RunnerReply::Unavailable);
             call.old.script("session.send_status", vec![status]);
             let passed = tokio::time::timeout(Duration::from_secs(60), call.hand_off(&call.old));
             assert_eq!(passed.await.unwrap_or(false), known);
@@ -612,6 +613,17 @@ async fn a_hand_off_that_may_have_arrived_in_the_old_session_is_not_sent_twice()
             assert!(old.len() >= 2 && old.iter().all(|send| send == &old[0]));
             call.calls.shutdown().await;
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hand_off_that_the_runner_took_before_a_restore_is_not_sent_under_a_new_id() {
+    for gemini in [false, true] {
+        let call = moving(gemini, vec![refused("outcome_unknown")]).await;
+        assert!(!call.hand_off(&call.old).await);
+        assert_eq!(sends(&call.old).len(), 1);
+        assert!(sends(&call.moved).is_empty());
+        call.calls.shutdown().await;
     }
 }
 

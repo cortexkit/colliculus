@@ -10,6 +10,7 @@ use colliculus_core::realtime::{
     gemini_applied_lines, EndMessage, EndSend, GeminiBinding, GeminiHandOffAttempt,
     GeminiHandOffState,
 };
+use cortexkit_role_llm_runner::user_commands::OUTCOME_UNKNOWN;
 use cortexkit_role_media::handoff::hand_off_message;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
@@ -113,6 +114,8 @@ async fn reconcile_attempt(
                 }
                 return;
             }
+            // After a restore the runner can't say more than this, however often it's asked.
+            Ok(Err(error)) if error.refusal_code() == Some(OUTCOME_UNKNOWN) => return,
             Err(_) => return,
             _ => {}
         }
