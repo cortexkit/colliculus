@@ -2359,18 +2359,13 @@ async fn engines_read_admits_only_app_readers_on_classic_routes() {
     for (index, (principal, app, mode, refusal)) in [
         (callosum.clone(), None, "classic", None),
         (direct.clone(), Some("alfonso-desktop"), "classic", None),
-        (direct.clone(), None, "classic", Some("unknown_agent")),
-        (
-            direct,
-            Some("another-app"),
-            "classic",
-            Some("unknown_agent"),
-        ),
+        (direct.clone(), None, "classic", Some("not_admitted")),
+        (direct, Some("another-app"), "classic", Some("not_admitted")),
         (
             json!({"kind":"reserved", "module_id":"astrocyte"}),
             None,
             "classic",
-            Some("unknown_agent"),
+            Some("not_admitted"),
         ),
         (callosum.clone(), None, "flow", Some("not_admitted")),
         (callosum, None, "codemode", Some("not_admitted")),

@@ -1196,8 +1196,9 @@ impl Handler {
                 // admit only the same app readers that get spelling hints.
                 if !CONTEXT_READERS.contains(&app_reader(principal, desktop_app)) {
                     return Err(Refusal::new(
-                        "unknown_agent".into(),
-                        "agent is unknown or not readable by this principal".into(),
+                        "not_admitted".into(),
+                        "Only Alfonso and paired devices can read which models are available."
+                            .into(),
                         RefusalDetail::new(RefusalClass::Permanent),
                     ));
                 }

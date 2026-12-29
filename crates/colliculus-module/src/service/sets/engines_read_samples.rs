@@ -54,7 +54,8 @@ async fn engines_read_samples_replay_served_handler_bytes() {
     assert_eq!(engine_state(result, "local", QWEN), "ready");
     assert_eq!(engine_state(result, "local", PARAKEET), "not_installed");
     assert_eq!(result["automatic"], "local/qwen3-asr-1.7b");
-    assert_eq!(refused["code"], "unknown_agent");
+    assert_eq!(refused["code"], "not_admitted");
+    assert_eq!(refused["detail"]["causes"][0]["code"], "not_allowed_here");
 
     fake.set_presence(Presence::Absent);
     speech.refresh().await;
