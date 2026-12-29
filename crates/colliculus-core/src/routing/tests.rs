@@ -841,39 +841,40 @@ async fn routing_finish_does_not_block_another_admission_but_is_joined_on_shutdo
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_timer_waits_for_a_due_report_that_is_already_out_and_settling_does_not() {
+async fn the_timer_waits_for_an_admission_whose_report_is_out_and_settling_does_not() {
     use std::future::Future;
     let f = Fixture::new(100);
     let id = f.submit(false).await.unwrap();
-    let (answer, held) = tokio::sync::oneshot::channel();
-    *f.peer.finish_answer.lock().unwrap() = Some(held);
+    f.peer.silent_start.store(true, Ordering::Release);
     let routing = f.routing.clone();
-    let finishing = tokio::spawn(async move {
-        let release =
-            AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
+    let starting = tokio::spawn(async move {
+        let start =
+            AccountObserveRequest::new(format!("{id}/1/started"), ObserveKind::AdmissionStarted)
                 .with_admission_id(format!("{id}/1"));
-        routing.account_observe(release).await
+        routing.account_observe(start).await
     });
     tokio::task::yield_now().await;
-    // The next try comes due while the first one is still out.
+    // The renewal comes due while nobody has answered the report yet.
     let due = f.routing.next_timer_ms().await.unwrap().unwrap();
     f.peer.recording.advance_clock(due - f.clock.now_ms());
-    let now = f.clock.now_ms();
 
     f.routing.settle().await.unwrap();
-    assert!(!finishing.is_finished());
-    // A driver that found something due calls again and again until it's done.
-    let mut timer = Box::pin(f.routing.fire_timer(now));
+    assert!(!starting.is_finished());
+    assert_eq!(f.peer.recording.calls().len(), 2);
+    // Whoever drives the timers comes back at once while something is due, so
+    // this must wait instead of returning without having done anything.
+    let mut timer = Box::pin(f.routing.fire_timer(due));
     std::future::poll_fn(|cx| {
         assert!(timer.as_mut().poll(cx).is_pending());
         std::task::Poll::Ready(())
     })
     .await;
-    answer.send(()).unwrap();
     timer.await.unwrap();
-    finishing.await.unwrap().unwrap();
-    assert_eq!(f.peer.recording.calls().len(), 2);
-    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    assert!(starting.await.unwrap().is_err());
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["mode"], "renew");
+    assert!(f.routing.next_timer_ms().await.unwrap() > Some(due));
 }
 
 #[tokio::test(start_paused = true)]
