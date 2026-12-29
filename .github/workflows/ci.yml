@@ -36,6 +36,9 @@ jobs:
           - platform: macOS 15
             runner: macos-15
             host: aarch64-apple-darwin
+          - platform: macOS Intel
+            runner: macos-15-intel
+            host: x86_64-apple-darwin
           - platform: windows-x64
             runner: windows-latest
             host: x86_64-pc-windows-msvc

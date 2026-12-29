@@ -82,13 +82,13 @@ jobs:
           for run in $runs; do
             # A green workflow can contain skipped jobs; all native jobs must pass.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
-              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15)", "Test (macOS)", "Test (windows-arm64)", "Test (windows-x64)"]')
+              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15)", "Test (macOS Intel)", "Test (macOS)", "Test (windows-arm64)", "Test (windows-x64)"]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"
               exit 0
             fi
           done
-          echo "::error::no ci.yml push run on main for $REVISION passed on all five release targets and on macOS 15"
+          echo "::error::no ci.yml push run on main for $REVISION passed on all release targets and on macOS 15"
           exit 1
 
   build:
