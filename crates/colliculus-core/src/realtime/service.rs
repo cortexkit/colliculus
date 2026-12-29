@@ -212,6 +212,7 @@ impl RealtimeStore {
                 usage: None,
                 video_ms: None,
                 delegations: Vec::new(),
+                transcript: None,
                 transcript_pending: false,
             })),
         )?;
@@ -292,6 +293,7 @@ impl RealtimeStore {
             let attached = binding.attached.is_some();
             binding.ended_answer = Some(answer.clone());
             binding.lease_end_pending = true;
+            binding.transcript = None;
             let message = end.message.filter(|_| attached).map(Box::new);
             binding.transcript_pending = message.is_some();
             record.end_message = message;
@@ -333,7 +335,7 @@ impl RealtimeStore {
     }
 
     /// Changes a running `openai_live` call's progress: its latest usage, a
-    /// handled request, the phone's camera time, or a spend-hold extension.
+    /// handled request, the conversation, the phone's camera time, or a spend-hold extension.
     /// An ended call is never changed (`call_id_reuse`).
     pub fn change_openai_live(
         &self,
@@ -361,6 +363,7 @@ impl RealtimeStore {
                     }
                 }
                 OpenaiLiveChange::Video(video_ms) => binding.video_ms = Some(video_ms),
+                OpenaiLiveChange::Transcript(transcript) => binding.transcript = Some(transcript),
                 OpenaiLiveChange::Budget { hold_id, .. } => {
                     if let Some(hold_id) = hold_id {
                         if binding.hold_id.is_some() {

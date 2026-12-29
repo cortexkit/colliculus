@@ -1067,6 +1067,101 @@ fn openai_live_records_written_before_later_fields_still_decode() {
     assert!(binding.model.is_empty() && binding.offer_sha256.is_empty());
     assert!(binding.hold_id.is_none() && binding.attached.is_none());
     assert!(binding.ended_answer.is_none() && !binding.lease_end_pending);
+    assert!(binding.transcript.is_none());
+}
+
+#[test]
+fn openai_live_transcript_is_dropped_when_the_previous_version_saves_the_row() {
+    // The previous binding had all these members but no conversation checkpoint.
+    #[derive(Serialize, Deserialize)]
+    struct PreviousBinding {
+        agent_id: String,
+        purpose: RealtimePurpose,
+        model: String,
+        offer_sha256: String,
+        hold_id: Option<Hold>,
+        attached: Option<OpenaiLiveAttach>,
+        ended_answer: Option<CallEndedAnswer>,
+        #[serde(default)]
+        lease_end_pending: bool,
+        usage: Option<OpenaiLiveUsage>,
+        video_ms: Option<u64>,
+        #[serde(default)]
+        delegations: Vec<String>,
+        #[serde(default)]
+        transcript_pending: bool,
+    }
+    #[derive(Serialize, Deserialize)]
+    enum PreviousWork {
+        OpenaiLive(Box<PreviousBinding>),
+    }
+    #[derive(Serialize, Deserialize)]
+    struct PreviousRecord {
+        work: PreviousWork,
+        #[serde(flatten)]
+        other: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let f = Fixture::new();
+    let record = reserve_live(&f, "invented-legacy-call");
+    let record_id = &record.usage.record_id;
+    let read = || -> Vec<u8> {
+        f.db.lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT body FROM realtime_records WHERE record_id = ?1",
+                [record_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let write = |body: Vec<u8>| {
+        f.db.lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE realtime_records SET body = ?1 WHERE record_id = ?2",
+                params![body, record_id],
+            )
+            .unwrap();
+    };
+    write(serde_json::to_vec(&serde_json::from_slice::<PreviousRecord>(&read()).unwrap()).unwrap());
+    let current = || {
+        f.live
+            .openai_live_binding(&record.usage.principal, "invented-legacy-call")
+            .unwrap()
+            .unwrap()
+    };
+    assert!(live(&current()).transcript.is_none());
+
+    let words = "the imaginary orchard";
+    f.live
+        .change_openai_live(
+            record_id,
+            OpenaiLiveChange::Transcript(OpenaiLiveTranscript {
+                lines: vec![OpenaiLiveLine {
+                    voice: false,
+                    text: words.into(),
+                    end_ms: 60,
+                    requests: vec![],
+                }],
+                person_start_ms: Some(0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert!(!format!("{:?}", current()).contains(words));
+    assert!(String::from_utf8(read()).unwrap().contains(words));
+
+    let mut previous: PreviousRecord = serde_json::from_slice(&read()).unwrap();
+    let PreviousWork::OpenaiLive(binding) = &mut previous.work;
+    binding.video_ms = Some(15);
+    write(serde_json::to_vec(&previous).unwrap());
+    let read_again = current();
+    assert_eq!(live(&read_again).video_ms, Some(15));
+    assert!(live(&read_again).transcript.is_none());
+    assert!(!String::from_utf8(read()).unwrap().contains(words));
 }
 
 fn reserve_live(f: &Fixture, call_id: &str) -> Record {
