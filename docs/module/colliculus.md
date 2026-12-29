@@ -41,7 +41,7 @@ What you need:
 
 ### Transcribe on this computer
 
-The Local AI Engine runs the speech models. It never downloads one by itself. Install the one you want:
+The Local AI Engine runs the speech models. On a Mac, it needs Apple silicon; on an Intel Mac, an online model writes your voice messages. The Local AI Engine never downloads a speech model by itself. Install the one you want:
 
 ```sh
 ck synapse models download qwen3-asr-1.7b
