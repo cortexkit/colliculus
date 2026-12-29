@@ -42,8 +42,11 @@ supervised by the local CortexKit daemon, in the user's own account.
   and nothing is sent to a provider. With Spending Tracker installed, a Fonso's
   own request for images, video, speech or a transcript also needs the
   Tracker's decision, and is refused when the Tracker doesn't answer. A
-  person's own voice messages, dictation and calls go ahead in that case, so a
-  spending limit doesn't hold for them during a Tracker outage.
+  person's own voice messages, dictation and calls wait a few seconds for it and
+  are then refused, too, if the person has set a limit. They go ahead without an
+  answer if the Tracker said before that there is no limit, or if it's switched
+  off or not installed. A call or dictation that is already running goes on for
+  up to five minutes without an answer.
 - **Live dictation.** Only the Alfonso desktop app and CortexKit's own modules
   on this computer can use live dictation; Connected Devices can't.
 - **Privacy choices.** The user chooses for each kind of media whether it stays
