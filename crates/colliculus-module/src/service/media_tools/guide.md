@@ -12,7 +12,9 @@ It returns `{kind, models}`. Each model has `provider`, `model`, `local`, `limit
 the only clip lengths it makes. A transcription model lists the kinds of file
 it reads as `formats`. `typical_output` is an example that the model
 accepts. Use the reported limits and supported values, not guesses about what a
-provider accepts. Omit optional fields when
+provider accepts. A model that needs a picture lists its formats, byte limit,
+minimum dimensions and accepted width-to-height ratios under `start_image`.
+Omit optional fields when
 you want the engine's default.
 For providers listed in `unusable_keys`, the person needs to sign in again or
 replace the key in Credential Vault.
@@ -25,7 +27,7 @@ the inputs for that kind:
 | Kind | Required inputs | Optional inputs |
 | --- | --- | --- |
 | `image` | `prompt` and exactly one of `size` (for example `512x512`) or `aspect_ratio` (for example `1:1`) | `resolution` only with `aspect_ratio` on engines that use resolutions rather than discrete sizes; `format`; `count` from 1 through 4 (default 1) |
-| `video` | `prompt`, `duration_s` from the model's `durations_s` list, `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
+| `video` | `prompt`, `duration_s` from the model's `durations_s` list, and either `start_image` for models that list it or `aspect_ratio` for other models | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
 | `speech` | `text`, `voice` copied from the model's `voices` list | `format` |
 | `transcription` | `artifact_id` of readable audio in your own or your project's artifacts | `language` supported by the model |
 
@@ -33,6 +35,13 @@ Prompts and speech text must not be blank. Speech engines without declared
 voices are not offered. Supply only supported dimensions and formats. An
 image batch is one task with one job per image. Do not send arguments from
 another action or kind.
+
+To make a video from a picture, first make an image and wait for its artifact.
+Then call `media` with `action: "generate"`, `kind: "video"`, `provider: "fal"`,
+`model: "fal-ai/kling-video/v3/pro/image-to-video"`, `prompt: "The fern sways in
+the breeze"`, `duration_s: 5`, and `start_image` set to the picture's `artifact_id`.
+Use a readable picture from your own or your project's artifacts. Do not send
+`aspect_ratio`: the video takes its shape from the picture.
 
 A transcription model reads audio files. Only `speechmatics` `enhanced` and
 `revai` `machine` also read a video file, and only MP4 (`video/mp4`). For any

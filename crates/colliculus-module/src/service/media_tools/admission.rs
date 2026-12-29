@@ -14,7 +14,7 @@ use cortexkit_role_agent_orchestrator::{
     AWAITED_WORK, AWAITED_WORK_CARD,
 };
 use cortexkit_role_budget::{MediaSpend, MediaUse, OutputFacts, VerdictRequest};
-use cortexkit_role_media::{bias::MediaPrivacy, describe::Engine};
+use cortexkit_role_media::{bias::MediaPrivacy, describe::Engine, jobs::JobInput};
 use cortexkit_role_routing::{
     capabilities::MEDIA_CHOICES,
     describe::RoleDescribe,
@@ -41,13 +41,14 @@ use crate::{
 };
 
 use super::{
+    artifact_input,
     codes::Code,
     inputs, models, pricing,
     restart::Look,
     runner::RunLane,
     scope::{peer_retry, ScopeError},
+    start_image,
     store::{Input, Status, Task, Tasks},
-    transcribe,
     verdict::{self, Answer, Deferred},
     MediaKind, TRANSCRIPTION_ENABLED,
 };
@@ -218,8 +219,8 @@ impl Action {
                         &["size", "aspect_ratio", "resolution", "format", "count"],
                     ),
                     MediaKind::Video => (
-                        &["provider", "model", "prompt", "duration_s", "aspect_ratio"],
-                        &["resolution", "audio"],
+                        &["provider", "model", "prompt", "duration_s"],
+                        &["aspect_ratio", "start_image", "resolution", "audio"],
                     ),
                     MediaKind::Speech => (&["provider", "model", "text", "voice"], &["format"]),
                     MediaKind::Transcription => {
@@ -524,6 +525,30 @@ impl MediaTools {
         cancelled: &Cancel,
         deadline: Instant,
     ) -> Result<Value, ErrorBody> {
+        if kind == MediaKind::Video
+            && args.get("aspect_ratio").is_none_or(Value::is_null)
+            && args.get("start_image").is_none()
+        {
+            // Neither video shape can start without its required field; do not ask
+            // routing merely to discover an omitted argument.
+            let (provider, model) = inputs::pin(&args)?;
+            let bindings = self.bindings.read().map_err(|_| Code::TaskUnavailable)?;
+            let engines = bindings
+                .iter()
+                .filter(|binding| binding.account_provider == provider)
+                .map(|binding| &binding.engine)
+                .chain(
+                    self.known_engines
+                        .iter()
+                        .filter(|engine| engine.provider == provider),
+                );
+            let limits = engines
+                .filter(|engine| engine.model == model && engine.kind == kind.kind())
+                .find_map(|engine| start_image::Limits::for_engine(engine, &Map::new()));
+            return Err(
+                limits.map_or_else(|| Code::field("aspect_ratio"), |limits| limits.required())
+            );
+        }
         let privacy = self.privacy(kind);
         if privacy == MediaPrivacy::LocalOnly {
             let has_local = self
@@ -578,12 +603,14 @@ impl MediaTools {
             (Input::Transcription(input), 1, output, output_facts)
         } else {
             let input = inputs::normalize(kind, args, &engine, &choice.facts)?;
-            (
-                Input::Job(input.input),
-                input.count,
-                input.output,
-                input.output_facts,
-            )
+            let job_input = match (input.input, input.start_image) {
+                (JobInput::Video(video), Some((id, limits))) => Input::VideoFromImage(
+                    self.normalize_start_image(&owner, &id, &limits, video, deadline, cancelled)
+                        .await?,
+                ),
+                (input, _) => Input::Job(input),
+            };
+            (job_input, input.count, input.output, input.output_facts)
         };
         if !engine.local && !self.budget.enabled() {
             return Err(Code::SpendCheckUnavailable.into());
@@ -789,7 +816,7 @@ impl MediaTools {
         if handoff
             && (!has("prefrontal", ARTIFACT_MAKER)
                 || (kind == MediaKind::Transcription
-                    && !has("prefrontal", transcribe::READ_CAPABILITY)))
+                    && !has("prefrontal", artifact_input::READ_CAPABILITY)))
         {
             return Err(Code::ArtifactUnavailable.into());
         }

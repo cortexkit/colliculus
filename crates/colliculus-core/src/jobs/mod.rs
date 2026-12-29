@@ -14,6 +14,8 @@ use cortexkit_role_media::{
 pub struct EngineBinding {
     pub engine: Engine,
     pub account_provider: String,
+    /// An internal adapter requirement that is not part of the declared engine.
+    pub video_reference_count: Option<usize>,
 }
 
 impl EngineBinding {
@@ -29,6 +31,7 @@ impl From<Engine> for EngineBinding {
         Self {
             account_provider: engine.provider.clone(),
             engine,
+            video_reference_count: None,
         }
     }
 }

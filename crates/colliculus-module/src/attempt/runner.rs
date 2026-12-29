@@ -1129,24 +1129,36 @@ impl AttemptRunner {
         } else {
             self.remote_url(&key, &job.account_provider)?
         };
-        let media = if let JobInput::Transcribe(input) = &job.request.input {
-            if input.audio.object_id.is_some() {
+        let media_input = match &job.request.input {
+            JobInput::Transcribe(input) => Some((&input.audio, "input.audio")),
+            JobInput::Video(input)
+                if self
+                    .rows
+                    .get(&key)
+                    .is_some_and(|row| row.video_reference_count == Some(1)) =>
+            {
+                let [picture] = input.references.as_deref().unwrap_or_default() else {
+                    return Err(invalid_media("input.references"));
+                };
+                if input.aspect_ratio.is_some() {
+                    return Err(invalid_media("input.aspect_ratio"));
+                }
+                Some((picture, "input.references[0]"))
+            }
+            _ => None,
+        };
+        let media = if let Some((input, field)) = media_input {
+            if input.object_id.is_some() {
                 self.services
                     .objects
-                    .resolve_input(&job.principal, &input.audio, "input.audio")
+                    .resolve_input(&job.principal, input, field)
                     .await
                     .map_err(outcome::refusal)?
                     .1
             } else {
                 STANDARD
-                    .decode(input.audio.data.as_deref().unwrap_or_default())
-                    .map_err(|_| {
-                        Failure::new(
-                            "invalid_params".into(),
-                            RefusalClass::Permanent,
-                            "invalid inline audio".into(),
-                        )
-                    })?
+                    .decode(input.data.as_deref().unwrap_or_default())
+                    .map_err(|_| invalid_media(field))?
             }
         } else {
             vec![]
@@ -1704,6 +1716,15 @@ fn engine_key(job: &RunJob) -> EngineKey {
         job.engine.provider.clone(),
         job.request.model.clone(),
     )
+}
+
+fn invalid_media(field: &str) -> Failure {
+    Failure::new(
+        "invalid_params".into(),
+        RefusalClass::Permanent,
+        "invalid media input".into(),
+    )
+    .with_detail([("field".into(), field.into())].into())
 }
 
 /// The attempt's usage while nothing is known about it but that it started. Selectors

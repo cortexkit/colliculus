@@ -156,6 +156,7 @@ pub(super) fn failed(failure: &Failure) -> Child {
             Code::NoCredit,
             Code::KeyRefused,
             Code::RateLimited,
+            Code::ResultGone,
             Code::ProviderUnavailable,
             Code::TooLarge,
             Code::LanguageUnknown,

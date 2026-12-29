@@ -1,6 +1,7 @@
 //! Alfonso media tools pin an engine, then hand durable work to the job driver.
 
 pub(super) mod admission;
+mod artifact_input;
 mod cancel;
 pub(super) mod catalog;
 pub(super) mod codes;
@@ -13,6 +14,7 @@ pub(crate) mod pricing;
 mod restart;
 pub(super) mod runner;
 pub(super) mod scope;
+mod start_image;
 mod store;
 mod transcribe;
 mod verdict;

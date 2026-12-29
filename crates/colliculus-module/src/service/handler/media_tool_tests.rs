@@ -53,6 +53,8 @@ use tokio::sync::Notify;
 mod output_facts;
 #[cfg(feature = "test-fakes")]
 mod paid;
+#[cfg(feature = "test-fakes")]
+mod picture_video;
 mod transcription;
 
 const PROVIDER: &str = "fixture-provider";
@@ -940,7 +942,7 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
     assert_eq!(tool.name, "media");
     assert_eq!(tool.capabilities, ["colliculus:media/v1"]);
     assert_eq!(tool.semantics, 1);
-    assert_eq!(tool.version.unwrap().to_string(), "1.0.0");
+    assert_eq!(tool.version.unwrap().to_string(), "1.1.0");
     assert_eq!(tool.execution_mode, Some(ExecutionMode::Unfenceable));
     assert_eq!(
         tool.modes.as_deref(),
@@ -949,7 +951,7 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
     check_flat_schema(&tool.input_schema).unwrap();
     assert_eq!(
         tool.schema_digest,
-        "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5"
+        "d4e3085449886526c9fc9f4c5f16e3041b57a1623520ed62095e1f442d91c97e"
     );
     assert_eq!(
         tool.description.as_deref(),
@@ -1021,7 +1023,8 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
 /// ones, and runners from before tool versions use the older pin form.
 #[tokio::test]
 async fn calls_run_for_every_definition_of_the_current_major() {
-    const CURRENT: &str = "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5";
+    const CURRENT: &str = "d4e3085449886526c9fc9f4c5f16e3041b57a1623520ed62095e1f442d91c97e";
+    const PREVIOUS: &str = "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5";
     let f = Fixture::new(true, false, false, vec![]);
     let send = |pin: Option<String>| {
         let mut body = json!({"name":"media","arguments":{"action":"status","task_id":"unknown"}});
@@ -1036,6 +1039,7 @@ async fn calls_run_for_every_definition_of_the_current_major() {
         format!("tp1:media:{CURRENT}:1"),
         format!("tp1:media:{other}:1"),
         format!("tp2:media:{CURRENT}:1"),
+        format!("tp2:media:{PREVIOUS}:1"),
         format!("tp2:media:{other}:1"),
     ] {
         assert_eq!(send(Some(pin.clone())).await, unpinned, "{pin}");

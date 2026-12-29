@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
 
-use super::{admission::Subject, codes::Code, restart, transcribe, MediaKind};
+use super::{admission::Subject, codes::Code, restart, start_image, transcribe, MediaKind};
 
 pub(in crate::service) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -115,6 +115,68 @@ fn read_tracker_wait<'de, D: Deserializer<'de>>(
 pub(super) enum Input {
     Job(JobInput),
     Transcription(transcribe::Input),
+    VideoFromImage(start_image::Input),
+}
+
+#[cfg(test)]
+mod input_compatibility {
+    use cortexkit_role_media::bias::Bias;
+
+    use super::*;
+
+    // The old record format accepts a bare job or a transcription with its
+    // artifact facts at the top level.
+    #[derive(Deserialize, Serialize)]
+    #[serde(untagged)]
+    enum OldInput {
+        Job(JobInput),
+        Transcription(OldTranscription),
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct OldTranscription {
+        #[serde(flatten)]
+        artifact: OldArtifact,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bias: Option<Bias>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct OldArtifact {
+        artifact_id: String,
+        size: u64,
+        sha256: String,
+        mime: String,
+        duration_ms: u64,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct OldRow {
+        input: Option<OldInput>,
+    }
+
+    #[test]
+    fn media_start_picture_row_is_unreadable_to_the_old_order_reader() {
+        let value = json!({
+            "video":{"prompt":"A fern", "duration_s":5},
+            "start_image":{"artifact_id":"art_example", "size":12,"sha256":"a".repeat(64),"mime":"image/png"},
+            "detected_mime":"image/png",
+        });
+        let input: Input = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(input, Input::VideoFromImage(_)));
+        let encoded = json!({"input": input});
+        assert_eq!(encoded["input"], value);
+        assert!(serde_json::from_value::<OldRow>(encoded).is_err());
+
+        let old_recording = json!({"artifact_id":"art_example","size":12,"sha256":"b".repeat(64),
+            "mime":"audio/wav","duration_ms":500,"language":"en"});
+        let input: Input = serde_json::from_value(old_recording.clone()).unwrap();
+        assert!(matches!(input, Input::Transcription(_)));
+        let old: OldRow = serde_json::from_value(json!({"input": input})).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap()["input"], old_recording);
+    }
 }
 
 impl Status {
@@ -216,7 +278,7 @@ pub(super) struct Position {
     /// When handing the finished result on failed for the first time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_failed_at_ms: Option<u64>,
-    /// The stored copy of the recording that this position's job is submitted
+    /// The stored copy of the artifact that this position's job is submitted
     /// with. A refused job leaves it for the next try.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_copy: Option<String>,

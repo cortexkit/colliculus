@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::ErrorBody;
 
-use super::{codes::Code, models, MediaKind};
+use super::{codes::Code, models, start_image, MediaKind};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +38,8 @@ struct VideoArgs {
     _model: String,
     prompt: String,
     duration_s: u64,
-    aspect_ratio: String,
+    aspect_ratio: Option<String>,
+    start_image: Option<String>,
     resolution: Option<String>,
     #[serde(default)]
     audio: bool,
@@ -84,6 +85,7 @@ fn read<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ErrorBody> {
             "text",
             "size",
             "aspect_ratio",
+            "start_image",
             "resolution",
             "format",
             "count",
@@ -104,6 +106,7 @@ fn read<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ErrorBody> {
 
 pub(super) struct Normalized {
     pub input: JobInput,
+    pub start_image: Option<(String, start_image::Limits)>,
     pub count: u64,
     pub output: String,
     pub output_facts: OutputFacts,
@@ -115,6 +118,29 @@ pub(super) fn normalize(
     engine: &Engine,
     routed_facts: &Map<String, Value>,
 ) -> Result<Normalized, ErrorBody> {
+    let start_image = if kind == MediaKind::Video {
+        start_image::Limits::for_engine(engine, routed_facts)
+    } else {
+        None
+    };
+    if let Some(limits) = &start_image {
+        if args.get("aspect_ratio").is_some() {
+            return Err(ErrorBody::new(
+                Code::InvalidParams.as_str(),
+                "Do not set aspect_ratio: this video takes its shape from the picture.",
+            )
+            .with_detail(serde_json::json!({"field":"aspect_ratio", "retryable":false})));
+        }
+        if args
+            .get("start_image")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(limits.required());
+        }
+    } else if args.get("start_image").is_some() {
+        return Err(Code::field("start_image"));
+    }
     // Routing can advertise a narrower catalog limit than the compiled adapter supports.
     if let Some(ratio) = args.get("aspect_ratio").and_then(Value::as_str) {
         if !models::routes_ratio(routed_facts, ratio) {
@@ -134,7 +160,7 @@ pub(super) fn normalize(
     }
     let order = match kind {
         MediaKind::Image => image(read(args)?, engine)?,
-        MediaKind::Video => video(read(args)?, engine, routed_facts)?,
+        MediaKind::Video => video(read(args)?, engine, routed_facts, start_image)?,
         MediaKind::Speech => speech(read(args)?, engine)?,
         MediaKind::Transcription => return Err(Code::RouteUnavailable.into()),
     };
@@ -229,6 +255,7 @@ fn image(args: ImageArgs, engine: &Engine) -> Result<Normalized, ErrorBody> {
     output_facts.format = known_format(input.format.as_deref(), engine);
     Ok(Normalized {
         input: JobInput::Image(input),
+        start_image: None,
         count,
         output,
         output_facts,
@@ -290,11 +317,13 @@ fn video(
     args: VideoArgs,
     engine: &Engine,
     routed_facts: &Map<String, Value>,
+    limits: Option<start_image::Limits>,
 ) -> Result<Normalized, ErrorBody> {
     let VideoArgs {
         prompt,
         duration_s,
         aspect_ratio,
+        start_image,
         resolution,
         audio,
         ..
@@ -303,14 +332,22 @@ fn video(
     if !models::clip_seconds(engine, routed_facts).contains(&duration_s) {
         return Err(Code::field("duration_s"));
     }
-    member(&engine.aspect_ratios, Some(&aspect_ratio), "aspect_ratio")?;
+    let start_image = match limits {
+        Some(limits) => Some((start_image.ok_or_else(|| limits.required())?, limits)),
+        None => {
+            let ratio = aspect_ratio
+                .as_deref()
+                .ok_or_else(|| Code::field("aspect_ratio"))?;
+            member(&engine.aspect_ratios, Some(ratio), "aspect_ratio")?;
+            None
+        }
+    };
     member(&engine.resolutions, resolution.as_deref(), "resolution")?;
     if audio && engine.audio == Some(false) {
         return Err(Code::field("audio"));
     }
-    let mut input = VideoInput::new(prompt, duration_s)
-        .with_aspect_ratio(aspect_ratio)
-        .with_audio(audio);
+    let mut input = VideoInput::new(prompt, duration_s).with_audio(audio);
+    input.aspect_ratio = aspect_ratio;
     input.resolution = resolution;
     let mut output_facts = OutputFacts::default();
     output_facts.count = Some(1);
@@ -322,8 +359,13 @@ fn video(
     output_facts.format = known_format(input.format.as_deref(), engine);
     Ok(Normalized {
         input: JobInput::Video(input),
+        output: if start_image.is_some() {
+            format!("1 video, {duration_s} s, from a picture")
+        } else {
+            format!("1 video, {duration_s} s")
+        },
+        start_image,
         count: 1,
-        output: format!("1 video, {duration_s} s"),
         output_facts,
     })
 }
@@ -361,6 +403,7 @@ fn speech(args: SpeechArgs, engine: &Engine) -> Result<Normalized, ErrorBody> {
     output_facts.format = known_format(Some(&format), engine);
     Ok(Normalized {
         input: JobInput::Synthesize(SynthesizeInput::new(text, voice, format)),
+        start_image: None,
         count: 1,
         output: format!("1 speech clip, {characters} characters"),
         output_facts,
