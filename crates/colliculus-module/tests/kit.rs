@@ -38,16 +38,6 @@ fn check_all_pass(cases: &BTreeSet<&str>, run: fn(&str) -> Outcome) {
         // Each invocation owns a new runtime and isolated store, and shuts down
         // its real service assembly after the engine attempts have settled.
         let outcome = run(name);
-        // The case hashes the literal names `alice` and `bob`, which aren't
-        // daemon principals. Check the stream admissions ourselves until the kit
-        // lets the adapter name its callers. Only the known assertion may fail.
-        if *name == "stream_realtime_admission_lifecycle" {
-            assert!(
-                matches!(&outcome, Outcome::Failed(reason) if reason.contains("stream key is not scoped by principal")),
-                "Run {name} without an exception when the kit supports registered callers: {outcome:?}"
-            );
-            continue;
-        }
         match outcome {
             Outcome::Passed => {}
             Outcome::NotApplicable(reason) => {

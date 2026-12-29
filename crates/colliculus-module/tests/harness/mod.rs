@@ -407,6 +407,10 @@ fn run_case_on(name: &str, gemini_model: Option<LiveModel>) -> Outcome {
 
 #[async_trait]
 impl MediaSubject for Harness {
+    fn stream_principal(&self, caller: &str) -> String {
+        dictation_principal(caller).to_owned()
+    }
+
     async fn configure_voice_front(&self, _: &str, reason: Option<&str>) -> SubjectResult<()> {
         front::configure(&self.fixtures, reason);
         Ok(())
