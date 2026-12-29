@@ -172,8 +172,7 @@ fn finished(
     let mut statement = tx
         .prepare_cached(
             "SELECT rowid,id,client_job_id,ended_at_ms,
-                    status NOT IN ('queued','running') AND objects_linked=1 AND objects_ended=1
-                        AND budget_hold_id IS NULL,
+                    status NOT IN ('queued','running') AND objects_linked=1 AND objects_ended=1,
                     EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),
                     octet_length(request)+coalesce(octet_length(output),0)
              FROM jobs INDEXED BY jobs_finished

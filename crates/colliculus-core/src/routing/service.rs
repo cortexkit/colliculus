@@ -735,18 +735,19 @@ impl Routing {
             .map_err(db)
     }
 
-    /// The admission to act on first at `now`, and what is due for it.
-    fn next_due(&self, now: u64) -> Result<Option<(u8, Admission)>, Refusal> {
+    /// The admissions with something due at `now`, in the order to act on them.
+    fn due(&self, now: u64) -> Result<Vec<String>, Refusal> {
         let now = i64::try_from(now).unwrap_or(i64::MAX);
-        Ok(self
+        let mut due: Vec<_> = self
             .read(DUE, now)?
             .into_iter()
             .filter_map(|row| {
                 let (due, kind) = row.due()?;
-                Some(((due, kind, row.request.admission_id.clone()), row))
+                Some((due, kind, row.request.admission_id))
             })
-            .min_by(|(left, _), (right, _)| left.cmp(right))
-            .map(|((_, kind, _), row)| (kind, row)))
+            .collect();
+        due.sort();
+        Ok(due.into_iter().map(|(_, _, id)| id).collect())
     }
 
     /// Whether the job goes on although its permission has run out, because its provider
@@ -771,20 +772,29 @@ impl Routing {
         Ok(true)
     }
 
-    async fn fire(&self, now: u64) -> Result<bool, Refusal> {
+    /// Act on the first due admission that isn't waiting for an answer. If all of
+    /// them are, `wait` says whether to wait for the first one.
+    async fn fire(&self, now: u64, wait: bool) -> Result<bool, Refusal> {
         // A lapse calls into Jobs without holding its admission turn. Prevent
         // another timer pass from claiming that lapse while the callback runs.
-        let Ok(_timer) = self.timer.try_lock() else {
+        let _timer = if wait {
+            self.timer.lock().await
+        } else if let Ok(timer) = self.timer.try_lock() {
+            timer
+        } else {
             return Ok(false);
         };
-        let Some((_, candidate)) = self.next_due(now)? else {
-            return Ok(false);
+        let due = self.due(now)?;
+        let free = due.iter().find_map(|id| {
+            let turn = self.turn(id).try_lock_owned().ok()?;
+            Some((id, turn))
+        });
+        let (id, turn) = match (free, due.first()) {
+            (Some(free), _) => free,
+            (None, Some(first)) if wait => (first, self.turn(first).lock_owned().await),
+            _ => return Ok(false),
         };
-        let id = candidate.request.admission_id;
-        let Ok(turn) = self.turn(&id).try_lock_owned() else {
-            return Ok(false);
-        };
-        let Some(mut row) = self.admission(&id)? else {
+        let Some(mut row) = self.admission(id)? else {
             return Ok(true);
         };
         let Some((_, kind)) = row.due().filter(|(due, _)| *due <= now) else {
@@ -1069,7 +1079,7 @@ impl RoutingService for Routing {
             return Ok(());
         }
         self.reconcile(false).await?;
-        while self.fire(self.clock.now_ms()).await? {}
+        while self.fire(self.clock.now_ms(), false).await? {}
         Ok(())
     }
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
@@ -1084,7 +1094,9 @@ impl RoutingService for Routing {
         let stopped = self.lease()?;
         if !*stopped && now_ms <= self.clock.now_ms() {
             self.reconcile(false).await?;
-            self.fire(now_ms).await?;
+            // The caller comes back at once while something is due. Returning
+            // without having waited for it would keep a processor busy.
+            self.fire(now_ms, true).await?;
         }
         Ok(())
     }

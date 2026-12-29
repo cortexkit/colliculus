@@ -70,6 +70,16 @@ async fn a_job_is_deleted_a_day_after_it_ended_not_after_it_was_submitted() {
     f.assert_deleted(4 * DAY_MS).await;
 }
 
+/// Otherwise the person's text would stay for as long as the owner is away. The
+/// owner lets such a hold expire by itself.
+#[tokio::test]
+async fn a_hold_that_nobody_takes_back_does_not_keep_the_job() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    seed(&f.store.lock().unwrap(), "job", 0, "text");
+    f.execute("UPDATE jobs SET budget_hold_id='hold'");
+    f.assert_deleted(DAY_MS).await;
+}
+
 #[tokio::test]
 async fn a_running_job_is_never_deleted() {
     let f = Fixture::new(LaneOptions::default(), true);
