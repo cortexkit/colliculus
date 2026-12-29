@@ -609,29 +609,12 @@
               "title": "Send spelling hints",
               "type": "boolean",
               "x-ck-bound": "lower_only",
+              "x-ck-hidden": true,
               "x-ck-order": 222,
               "x-ck-ordering": [
                 false,
                 true
               ],
-              "x-ck-safety": {
-                "balanced": {
-                  "line": "Fonso names go with live dictation for better transcripts",
-                  "value": true
-                },
-                "careful": {
-                  "line": "Fonso names go with live dictation for better transcripts",
-                  "value": true
-                },
-                "locked": {
-                  "line": "Fonso names never go with live dictation",
-                  "value": false
-                },
-                "open": {
-                  "line": "Fonso names go with live dictation for better transcripts",
-                  "value": true
-                }
-              },
               "x-ck-section": "Privacy"
             },
             "media": {
