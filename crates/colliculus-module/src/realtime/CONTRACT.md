@@ -648,8 +648,11 @@ a call carries the failure `module_restarted`; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 
-**The message about a call.** For both protocols it is a duty of the call's
-record (`Record::end_message`). When you hang up, your Fonso gets the conversation
+**The message about a call.** Both protocols keep the conversation on the running
+call's record. GPT-Live checkpoints the newest 80,000 bytes of text and hand-off
+progress; at the end it replaces that checkpoint with the message in the same
+transaction. For both protocols the message is a duty of the call's record
+(`Record::end_message`). When you hang up, your Fonso gets the conversation
 as soon as it can work again. With an older Agent Coordination or Chat Views,
 it only gets the conversation if it can work when you hang up.
 
