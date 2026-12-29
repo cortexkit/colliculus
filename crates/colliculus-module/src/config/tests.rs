@@ -41,7 +41,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
         privacy["properties"]["image"],
         json!({
             "type": "object", "unevaluatedProperties": false, "title": "Images",
-            "description": "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
+            "description": "Controls privacy for the images that your Fonsos make.",
             "required": ["media"], "x-ck-required": false,
             "x-ck-section": "Privacy", "x-ck-order": 230,
             "properties": {

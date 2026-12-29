@@ -117,7 +117,7 @@ pub(super) fn document() -> Value {
     });
     let mut images = optional_media_privacy_rule(
         "Images",
-        "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
+        "Controls privacy for the images that your Fonsos make.",
         "Choose whether images can use a cloud engine or must stay on your devices.",
     );
     images["properties"]["media"]["title"] = json!("Images");

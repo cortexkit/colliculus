@@ -564,7 +564,7 @@
       },
       "properties": {
         "image": {
-          "description": "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
+          "description": "Controls privacy for the images that your Fonsos make.",
           "properties": {
             "media": {
               "description": "Choose whether images can use a cloud engine or must stay on your devices.",
