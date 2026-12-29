@@ -38,8 +38,10 @@ pub(super) fn document() -> Value {
                     ), SafetyLines {
                         media_loose: "Voice messages and Fonso transcripts can use cloud speech engines",
                         media_tight: "Audio for voice messages and Fonso transcripts stays on your devices",
-                        names_loose: "Fonso names go with voice messages and Fonso transcripts for better spelling",
-                        names_tight: "Fonso names never go with voice messages or Fonso transcripts",
+                        names: Some((
+                            "Fonso names go with voice messages and Fonso transcripts for better spelling",
+                            "Fonso names never go with voice messages or Fonso transcripts",
+                        )),
                     }),
                     "stream_transcribe": with_safety_levels(speech_privacy_rule(
                         "Live dictation",
@@ -49,8 +51,7 @@ pub(super) fn document() -> Value {
                     ), SafetyLines {
                         media_loose: "Live dictation uses cloud speech engines",
                         media_tight: "Live dictation stays on your devices",
-                        names_loose: "Fonso names go with live dictation for better transcripts",
-                        names_tight: "Fonso names never go with live dictation",
+                        names: None,
                     }),
                 },
                 "patternProperties": {
@@ -265,8 +266,10 @@ fn speech_privacy_rule(title: &str, description: &str, media: &str, bias: &str) 
 struct SafetyLines {
     media_loose: &'static str,
     media_tight: &'static str,
-    names_loose: &'static str,
-    names_tight: &'static str,
+    /// `None` while no engine for the feature accepts names. The choice would
+    /// change nothing then, so Settings and the safety levels leave it out. It
+    /// stays in the schema, so that a file that has it is still valid.
+    names: Option<(&'static str, &'static str)>,
 }
 
 /// What each safety level sets for a speech feature. Only Locked keeps audio
@@ -279,12 +282,13 @@ fn with_safety_levels(mut rule: Value, lines: SafetyLines) -> Value {
         lines.media_loose,
         lines.media_tight,
     );
-    rule["properties"]["bias_remote"]["x-ck-safety"] = safety_levels(
-        json!(true),
-        json!(false),
-        lines.names_loose,
-        lines.names_tight,
-    );
+    let names = &mut rule["properties"]["bias_remote"];
+    match lines.names {
+        Some((loose, tight)) => {
+            names["x-ck-safety"] = safety_levels(json!(true), json!(false), loose, tight);
+        }
+        None => names["x-ck-hidden"] = json!(true),
+    }
     rule
 }
 

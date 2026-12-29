@@ -64,6 +64,24 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
 }
 
 #[test]
+fn the_choice_about_names_is_shown_for_features_whose_engines_accept_them() {
+    let schema = schema::checked();
+    let rows = colliculus_engines::rows::compiled_rows().unwrap();
+    for (rule, kind) in [
+        ("transcribe", Kind::Transcribe),
+        ("stream_transcribe", Kind::StreamTranscribe),
+    ] {
+        let names = &schema.normalized()["properties"]["privacy"]["properties"][rule]["properties"]
+            ["bias_remote"];
+        let accepted = rows
+            .iter()
+            .any(|row| row.engine.kind == kind && row.engine.accepts_bias());
+        assert_eq!(names["x-ck-hidden"] != true, accepted, "{rule}");
+        assert_eq!(names.get("x-ck-safety").is_some(), accepted, "{rule}");
+    }
+}
+
+#[test]
 fn image_tool_privacy_does_not_inherit_the_voice_message_rule_at_any_safety_level() {
     let schema = schema::checked();
     let normalized = schema.normalized();
@@ -393,6 +411,9 @@ fn declaration_is_valid_and_matches_documented_settings() {
             ("media", json!("remote_allowed"), json!("local_only")),
             ("bias_remote", json!(true), json!(false)),
         ] {
+            if rule[leaf]["x-ck-hidden"] == true {
+                continue;
+            }
             let marks = &rule[leaf]["x-ck-safety"];
             // A marked leaf needs a default, or the safety level can't read it
             // as matching any level.

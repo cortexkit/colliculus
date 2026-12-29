@@ -119,7 +119,7 @@ Where live dictation audio may go: `remote_allowed` (default) or `local_only`. W
 
 ### `/privacy/stream_transcribe/bias_remote`
 
-Controls whether any cloud engine may receive spelling hints with live dictation. Only engines that accept names use it. Default: `true`.
+Controls whether a cloud engine may receive spelling hints with live dictation. It changes nothing at the moment, because no engine for live dictation accepts names, so Settings doesn't show it. Default: `true`.
 
 ### `/privacy/image`
 
@@ -241,7 +241,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 - **Every provider is unavailable:** check your internet connection and, if you use one, the proxy, because Voice and Media never goes around a proxy that doesn't answer. If the proxy is at fault, a Fonso's failed task says so, and `ck module logs colliculus` shows the reason.
 - **A call has no sound, but other jobs work:** the phone reaches the provider directly. The network your phone is on may block that; try another network.
 - **A call ends with `vendor_billing`:** the credit on your provider account is used up. Add credit there, then call again.
-- **Names come out wrong:** only the names of your Fonsos, projects and modules and a few words of CortexKit itself are sent as spelling hints. A speech model on your computer uses at most 30 of them. For those, check that `/privacy/transcribe/bias_remote` (voice messages and a Fonso's transcripts) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
+- **Names come out wrong:** only the names of your Fonsos, projects and modules and a few words of CortexKit itself are sent as spelling hints. A speech model on your computer uses at most 30 of them. For those, check that `/privacy/transcribe/bias_remote` (voice messages and a Fonso's transcripts) is `true` and that the speech engine accepts names. Live dictation doesn't use spelling hints.
 - **Health says it is starting up:** for the first 30 seconds that's normal. If it takes longer, the health details name what it is waiting for. When it waits for settings, check in the desktop app's Settings page whether a change needs your approval.
 - **Health says "Waiting for settings" and names a setting:** Voice and Media can't start with that setting, for example because it no longer exists or its value isn't allowed. `ck health colliculus --verbose` shows the name and the reason. Open Settings in the desktop app and choose another value, or remove that line from `cortexkit/colliculus.jsonc` under your configuration home. Voice and Media then starts by itself.
 - **Calls are refused because the chosen call model isn't announced yet:** AI Model Routing doesn't know your choice yet, and Voice and Media doesn't use another model instead. It tries again by itself. If CortexKit is too old for this, the refusal says so: update it, or choose the default call model.
