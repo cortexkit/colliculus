@@ -53,6 +53,7 @@ use tokio::sync::Notify;
 mod output_facts;
 #[cfg(feature = "test-fakes")]
 mod paid;
+mod parallel;
 mod transcription;
 
 const PROVIDER: &str = "fixture-provider";
@@ -100,6 +101,7 @@ struct Fake {
     opened: Mutex<Vec<Value>>,
     finished: Mutex<Vec<Value>>,
     artifacts: AtomicU64,
+    parallel: parallel::PeerState,
     audio: transcription::AudioPeer,
     hints: Mutex<transcription::Hints>,
     open_failure: AtomicU8,
@@ -320,6 +322,11 @@ impl image_tool::Peers for Arc<Fake> {
         Ok(self.clone())
     }
 
+    async fn open_sync(&self, _: Duration) -> Result<Arc<dyn PeerTransport>, PeerError> {
+        self.parallel.open_sync().await?;
+        Ok(self.clone())
+    }
+
     async fn describe(
         &self,
         scope: &ScopeSelector,
@@ -440,14 +447,17 @@ impl PeerTransport for Fake {
                 let index = self.artifacts.fetch_add(1, Ordering::SeqCst) + 1;
                 json!({"result":{"artifact_id":format!("art_{index:016x}"),"sealed":inline,"chunk_bytes":2_097_152}})
             }
-            "artifact.append" => json!({"result":{"landed_offset":params["offset"]}}),
+            "artifact.append" => {
+                self.parallel.append(&params).await;
+                json!({"result":{"landed_offset":params["offset"]}})
+            }
             "artifact.seal" => {
                 json!({"result":{"artifact_id":params["artifact_id"],"sealed":true}})
             }
             "artifact.stat" | "artifact.read_range" => {
                 return self.audio.call(method, params).await
             }
-            "awaited_work.sync" => json!({"lost":[], "unknown":[]}),
+            "awaited_work.sync" => self.parallel.sync(&params),
             "awaited_work.open" => {
                 let id = params["key"].as_str().unwrap();
                 let row = record(&self.store, id).expect("open before task insert");
@@ -471,6 +481,7 @@ impl PeerTransport for Fake {
                 if self.without_card_tag.load(Ordering::SeqCst) {
                     assert!(params.get("card_id").is_none());
                 }
+                self.parallel.open(id);
                 if self.block_open.load(Ordering::SeqCst) {
                     self.entered.notify_one();
                     self.resume.notified().await;
@@ -484,6 +495,7 @@ impl PeerTransport for Fake {
                 json!({"item":{"key":id,"label":params["label"],"state":"open","opened_at_ms":0}})
             }
             "awaited_work.finish" => {
+                self.parallel.finish(params["key"].as_str().unwrap())?;
                 self.finished.lock().unwrap().push(params.clone());
                 json!({"item":{"key":params["key"],"label":"Make images",
                     "state":params["outcome"],"opened_at_ms":0}})
@@ -677,6 +689,7 @@ impl Fixture {
             opened: Default::default(),
             finished: Default::default(),
             artifacts: Default::default(),
+            parallel: Default::default(),
             audio: Default::default(),
             hints: Default::default(),
             open_failure: AtomicU8::new(0),

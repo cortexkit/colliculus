@@ -10,10 +10,10 @@ use colliculus_core::{
 };
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_media::errors::{Failure, RefusalClass};
-use tokio::sync::Mutex;
 
 use super::{
     codes::Code,
+    gates::TaskGates,
     store::{Task, Tasks},
     verdict::Answer,
 };
@@ -21,7 +21,7 @@ use super::{
 pub(super) struct TaskKeyCheck {
     budget: Budget,
     tasks: Tasks,
-    actions: Arc<Mutex<()>>,
+    gates: TaskGates,
     task_id: String,
     /// Keep the original question id so choosing a key won't ask the person
     /// for a second approval.
@@ -29,16 +29,11 @@ pub(super) struct TaskKeyCheck {
 }
 
 impl TaskKeyCheck {
-    pub fn new(
-        budget: Budget,
-        tasks: Tasks,
-        actions: Arc<Mutex<()>>,
-        task: &Task,
-    ) -> Option<Arc<Self>> {
+    pub fn new(budget: Budget, tasks: Tasks, gates: TaskGates, task: &Task) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             budget,
             tasks,
-            actions,
+            gates,
             task_id: task.id.clone(),
             request: task.verdict_question()?,
         }))
@@ -49,7 +44,7 @@ impl TaskKeyCheck {
     async fn keep(&self, hold_id: Hold, expires_at_ms: Option<u64>) -> Result<(), Code> {
         // Released by being dropped if the job is stopped here or the task is over.
         let reservation = self.budget.reservation(Some(hold_id.clone()));
-        let _action = self.actions.lock().await;
+        let _action = self.gates.lock(&self.task_id).await;
         let current = self.tasks.get(&self.task_id)?;
         if let Some(task) = current
             .as_ref()

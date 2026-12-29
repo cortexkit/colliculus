@@ -13,7 +13,7 @@ use colliculus_core::jobs::TOOL_PRINCIPAL;
 
 impl MediaTools {
     pub(super) async fn cancel(&self, owner: &Subject, task: Task) -> Result<Value, ErrorBody> {
-        let _gate = self.actions.lock().await;
+        let _gate = self.gates.lock(&task.id).await;
         loop {
             let mut current = self.owned(owner, &task.id)?;
             match current.status {

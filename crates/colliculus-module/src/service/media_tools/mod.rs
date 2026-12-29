@@ -5,6 +5,7 @@ mod cancel;
 pub(super) mod catalog;
 pub(super) mod codes;
 mod delivery;
+mod gates;
 mod inputs;
 mod key_check;
 pub(crate) mod models;
@@ -91,5 +92,9 @@ impl admission::MediaTools {
     pub(super) fn with_test_lane(mut self, lane: runner::RunLane) -> Self {
         self.lane = Some(lane);
         self
+    }
+
+    pub(super) fn task_gates_idle(&self) -> bool {
+        self.gates.is_empty()
     }
 }

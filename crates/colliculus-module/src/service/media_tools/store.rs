@@ -462,7 +462,7 @@ fn store_error(error: rusqlite::Error) -> Code {
     }
 }
 
-const DUE: &str = "SELECT id FROM media_tasks INDEXED BY media_tasks_due
+const DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms <= ?1 ORDER BY due_at_ms, id";
 const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms < ?1 ORDER BY due_at_ms, id";
@@ -631,20 +631,23 @@ impl Tasks {
     }
 
     /// The tasks whose stored time has come, without reading their records.
-    pub fn due(&self, now_ms: u64) -> Result<Vec<String>, Code> {
+    pub fn due(&self, now_ms: u64) -> Result<Vec<(u64, String)>, Code> {
         let error = store_error;
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(DUE).map_err(error)?;
         let ids = statement
-            .query_map([now_ms.min(NEVER - 1) as i64], |row| row.get(0))
+            .query_map([now_ms.min(NEVER - 1) as i64], |row| {
+                let at_ms = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                Ok((at_ms, row.get(1)?))
+            })
             .and_then(Iterator::collect)
             .map_err(error);
         ids
     }
 
     /// The earliest stored time at which a task has to be looked at. `not_before`
-    /// names the time until which a task is left alone in any case.
-    pub fn next_due(&self, not_before: impl Fn(&str) -> u64) -> Result<Option<u64>, Code> {
+    /// names the time until which a task is left alone, or skips the task entirely.
+    pub fn next_due(&self, not_before: impl Fn(&str) -> Option<u64>) -> Result<Option<u64>, Code> {
         let error = store_error;
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(NEXT_DUE).map_err(error)?;
@@ -657,8 +660,10 @@ impl Tasks {
                 break;
             }
             let id: String = row.get(1).map_err(error)?;
-            let due = stored.max(not_before(&id));
-            next = Some(next.map_or(due, |next| next.min(due)));
+            if let Some(not_before) = not_before(&id) {
+                let due = stored.max(not_before);
+                next = Some(next.map_or(due, |next| next.min(due)));
+            }
         }
         Ok(next)
     }

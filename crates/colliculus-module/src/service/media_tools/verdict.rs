@@ -112,8 +112,8 @@ pub(super) fn expired(task: &Task, now: u64) -> bool {
 }
 
 pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -> Result<(), Code> {
+    let action = tools.gates.lock(&task.id).await;
     if let Answer::Allow(hold, expires_at_ms) = answer {
-        let action = tools.actions.lock().await;
         let now = tools.clock.now_ms();
         let Some(mut current) = tools.tasks.get(&task.id)? else {
             return Ok(());
@@ -186,6 +186,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
         && (card_changed || old_delay != delay)
     {
         let text = delay.map_or("Waiting for media approval.", |delay| delay.message());
+        drop(action);
         tools.progress(task, text).await;
     }
     Ok(())
