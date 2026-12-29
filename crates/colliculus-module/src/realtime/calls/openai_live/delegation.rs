@@ -4,14 +4,16 @@
 //! said on the request they answer.
 
 use super::{
+    checkpoint::{Checkpoint, Progress as CheckpointProgress},
     driver::{Append, Request},
+    ending::EndCause,
     LiveCall, Outbound,
 };
 use crate::{
     peers::{bus::wakes::Wake, PeerTransport},
     realtime::calls::{
         call_fork::CallFork, front, handoffs, quick_question::quick_question, reply::VoiceReply,
-        transcript::Mark, Calls,
+        Calls,
     },
 };
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
@@ -176,13 +178,18 @@ impl Delivery {
     /// Registers each send id before it goes on the wire, since the Fonso
     /// can reply before the runner's receipt arrives. A resend shares its
     /// original's replies.
-    pub(in crate::realtime::calls) fn register(
+    pub(in crate::realtime::calls) async fn register(
         &self,
         id: &str,
         original: &str,
         target: &front::Head,
-    ) {
-        self.mark(Mark::NotConfirmed);
+    ) -> bool {
+        if let Err(error) = self.save_progress(CheckpointProgress::BeforeSend).await {
+            if error.code != "call_id_reuse" {
+                self.live.ending.request(EndCause::storage(error));
+            }
+            return false;
+        }
         self.live.replies.lock().unwrap().sends.insert(
             id.to_owned(),
             SentHandOff {
@@ -192,21 +199,20 @@ impl Delivery {
                 session: target.target.session.clone(),
             },
         );
+        true
     }
 
     /// The runner accepted the send `id`: the voice may now say it was passed
     /// on, and the request holds off the end for silence until it is answered.
     /// `arrived` once the Fonso's session has it.
-    pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
+    pub(in crate::realtime::calls) async fn accepted(&self, id: &str, arrived: bool) {
         // A later status that says less doesn't undo the arrival.
-        if arrived {
-            self.mark(Mark::Passed);
-        }
-        self.live
-            .passed_on
-            .lock()
-            .unwrap()
-            .insert(self.number, id.to_owned());
+        let _ = self
+            .save_progress(CheckpointProgress::Accepted {
+                send_id: id.to_owned(),
+                arrived,
+            })
+            .await;
         if !self.accepted.swap(true, Ordering::AcqRel) {
             self.live
                 .unanswered
@@ -221,16 +227,15 @@ impl Delivery {
     }
 
     /// The send accepted last did not reach the Fonso after all.
-    pub(in crate::realtime::calls) fn attempt_failed(&self) {
-        self.mark(Mark::NotPassed);
-        self.live.passed_on.lock().unwrap().remove(&self.number);
+    pub(in crate::realtime::calls) async fn attempt_failed(&self) -> bool {
+        self.save_progress(CheckpointProgress::Failed).await.is_ok()
     }
 
     /// `send_id` is the id of the hand-off's first send.
     async fn finished(&self, send_id: &str, outcome: handoffs::Outcome) {
         match outcome {
             handoffs::Outcome::Failed | handoffs::Outcome::NotReached { .. } => {
-                self.mark(Mark::NotPassed);
+                self.attempt_failed().await;
                 // A failed delivery holds nothing, even after an acceptance.
                 self.live
                     .unanswered
@@ -262,8 +267,7 @@ impl Delivery {
     /// the Fonso has it. The Fonso may still answer, so the request goes on
     /// holding off the end for silence.
     fn doubt(&self, send_id: &str) {
-        let arrived =
-            self.live.marks.lock().unwrap().get(&self.delegation_id) == Some(&Mark::Passed);
+        let arrived = self.live.checkpoint.passed(&self.delegation_id);
         // Held until the line is queued, so no reply can be queued ahead of it.
         let replies = self.live.replies.lock().unwrap();
         if !arrived && !replies.count.contains_key(send_id) {
@@ -271,13 +275,18 @@ impl Delivery {
         }
     }
 
-    /// What the end-of-call message will say about this request.
-    fn mark(&self, mark: Mark) {
-        self.live
-            .marks
-            .lock()
-            .unwrap()
-            .insert(self.delegation_id.clone(), mark);
+    async fn save_progress(
+        &self,
+        progress: CheckpointProgress,
+    ) -> Result<(), cortexkit_role_media::errors::Refusal> {
+        Checkpoint::save_progress(
+            self.service.clone(),
+            self.live.clone(),
+            self.delegation_id.clone(),
+            self.number,
+            progress,
+        )
+        .await
     }
 
     fn append(&self, commentary: bool, text: impl Into<String>) {

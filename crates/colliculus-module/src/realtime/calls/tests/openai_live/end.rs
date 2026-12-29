@@ -27,6 +27,7 @@ use cortexkit_role_media::{
     usage::{Measure, Source, UsageRecord},
 };
 
+mod checkpoint;
 mod coordination;
 
 const MISSED: &str =
@@ -877,8 +878,6 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     let f = joined().await;
     *f.vendor.close_usage.lock().unwrap() = final_usage("20");
     f.runner.script("session.send", vec![receipt("pending")]);
-    heard(&f, "this line is lost", 0, 900);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     f.calls.shutdown().await;
     assert!(!f.record().unwrap().terminal);
     // The lease has passed by the time Voice and Media is back: the join
@@ -895,8 +894,7 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     until(|| transcripts(&f).len() == 1).await;
     let message = &transcripts(&f)[0];
     assert!(message.to_string().contains(LOST));
-    assert!(!message.to_string().contains("this line is lost"));
-    // The card goes with the message, but the lines are gone.
+    // Even without any recorded words the card goes with the message.
     let cards = cards(&f);
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].0, message["send_id"]);

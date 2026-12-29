@@ -168,17 +168,14 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             delivery.notice_display(),
         ),
     };
-    let accepted = |id: &str, arrived: bool| match &call {
+    let accepted = async |id: &str, arrived: bool| match &call {
         DeliveryCall::Gemini(delivery) => delivery.accepted(id, arrived),
-        DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id, arrived),
+        DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id, arrived).await,
     };
     // Whether the failure could be recorded.
-    let failed = |id: &str, reason: &str| match &call {
+    let failed = async |id: &str, reason: &str| match &call {
         DeliveryCall::Gemini(delivery) => delivery.attempt_failed(id, reason),
-        DeliveryCall::OpenaiLive(delivery) => {
-            delivery.attempt_failed();
-            true
-        }
+        DeliveryCall::OpenaiLive(delivery) => delivery.attempt_failed().await,
     };
     let terminal = |send_id: &str, agent_id: &str, outcome: Outcome, reason: &str| {
         let outcome_name = match outcome {
@@ -228,6 +225,17 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                 "delivery_order_unsupported",
             );
         }
+        // Register before the Fonso can see the hand-off and reply to it.
+        if let DeliveryCall::OpenaiLive(delivery) = call {
+            if !delivery.register(&id, original, &target).await {
+                return terminal(
+                    &id,
+                    &target.agent,
+                    Outcome::Failed,
+                    "attempt_not_registered",
+                );
+            }
+        }
         if let Err(code) = write_notice(display, &target.target, &id, &notice).await {
             tracing::warn!(code, "voice handoff notice write failed");
         }
@@ -250,7 +258,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     );
                 }
             }
-            DeliveryCall::OpenaiLive(delivery) => delivery.register(&id, original, &target),
+            DeliveryCall::OpenaiLive(_) => {}
         }
         let request_yield = target.description.declares(capabilities::NOTICE_YIELD)
             && !yield_refused_flag.load(Relaxed);
@@ -289,7 +297,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                             Err(_) => false,
                         };
                     if absent {
-                        if !failed(&id, error.kind()) {
+                        if !failed(&id, error.kind()).await {
                             return terminal(
                                 &id,
                                 &target.agent,
@@ -317,7 +325,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                 Ok(Err(error)) if request_yield && !unknown && yield_refused(&error) => {
                     // The runner can advertise yield before the agent's plan allows it.
                     // A direct refusal wrote nothing, but changing the flag requires a new id.
-                    if !failed(&id, "yield_refused") {
+                    if !failed(&id, "yield_refused").await {
                         return terminal(
                             &id,
                             &target.agent,
@@ -342,7 +350,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                         Some(errors::SCOPE_OWNER_MISMATCH | errors::SESSION_MOVING)
                     ) => {}
                 Ok(Err(error)) if error.refusal_code().is_some() && !unknown => {
-                    failed(&id, error.kind());
+                    failed(&id, error.kind()).await;
                     return terminal(&id, &target.agent, Outcome::Failed, error.kind());
                 }
                 Ok(Err(error)) if error.refusal_code().is_some() => {
@@ -352,7 +360,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                             break;
                         }
                         Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
-                            failed(&id, "unknown_send");
+                            failed(&id, "unknown_send").await;
                             return terminal(&id, &target.agent, Outcome::Failed, "unknown_send");
                         }
                         Ok(Err(error)) if error.refusal_code() == Some(OUTCOME_UNKNOWN) => {
@@ -377,7 +385,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             let outcome = if unknown {
                 Outcome::Unknown
             } else {
-                failed(&id, "timeout");
+                failed(&id, "timeout").await;
                 Outcome::Failed
             };
             return terminal(&id, &target.agent, outcome, "timeout");
@@ -392,7 +400,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     return terminal(&id, &target.agent, Outcome::Unknown, "delivery_unknown");
                 }
                 Arrival::NotArrived(reason) => {
-                    let saved = failed(&id, &reason);
+                    let saved = failed(&id, &reason).await;
                     match reason.as_str() {
                         // The same account would be refused again at once.
                         REASON_ROUTING_REFUSED | RUN_FAILED | REASON_SPEND_LIMIT_REACHED => {
@@ -426,9 +434,9 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     terminal(&id, &target.agent, Outcome::Failed, &reason);
                     break;
                 }
-                Arrival::OnItsWay => accepted(&id, false),
+                Arrival::OnItsWay => accepted(&id, false).await,
                 Arrival::Arrived => {
-                    accepted(&id, true);
+                    accepted(&id, true).await;
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
                         return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
@@ -444,7 +452,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                             .is_some_and(|error| error.class == "handover_failed")
                             && state.is_terminal()
                         {
-                            if !failed(&id, "handover_failed") {
+                            if !failed(&id, "handover_failed").await {
                                 return terminal(
                                     &id,
                                     &target.agent,

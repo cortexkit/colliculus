@@ -22,8 +22,7 @@ pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// How long a call that Voice and Media ended itself waits for the phone's
 /// `call_ended`, which carries the camera time.
 pub(super) const PHONE_WAIT: Duration = Duration::from_secs(30);
-/// The whole end-of-call transcript of a call that a restart ended: until the
-/// end, transcript lines are kept in memory only.
+/// An attached call ended by a restart before any conversation was saved.
 pub(super) const TRANSCRIPT_LOST: &str =
     "The call transcript was lost when Voice and Media restarted.";
 

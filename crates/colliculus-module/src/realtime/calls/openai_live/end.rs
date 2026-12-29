@@ -22,7 +22,7 @@ pub(super) struct EndTranscript {
 }
 
 impl EndTranscript {
-    /// After a restart: neither the lines nor the hand-offs were kept.
+    /// There were no saved words to recover for this attached call.
     pub(super) fn lost() -> Self {
         Self {
             message: TRANSCRIPT_LOST.into(),
