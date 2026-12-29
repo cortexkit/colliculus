@@ -663,7 +663,7 @@ async fn with_several_keys_dictation_asks_about_the_chosen_one_before_anything_i
 }
 
 #[tokio::test(start_paused = true)]
-async fn budget_other_key_dictation_uses_only_the_replacement() {
+async fn budget_other_key_dictation_uses_and_renews_only_the_replacement() {
     let fake = Fake::new([
         Verdict::allow(),
         Verdict::Refuse {
@@ -671,10 +671,17 @@ async fn budget_other_key_dictation_uses_only_the_replacement() {
         },
         Verdict::allow_with_hold("moving-hold", 500_000),
     ]);
-    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), fake.client());
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
     f.peers.several_keys.store(true, Ordering::SeqCst);
     f.peers.other_key.store(true, Ordering::SeqCst);
+    f.peers.lease.store(2_000, Ordering::SeqCst);
     let mut call = f.open().await;
+    f.peers.lease.store(9_000, Ordering::SeqCst);
+    clock.0.store(1_500, Ordering::SeqCst);
+    f.renewals_asked(1).await;
+    // Past the first permission: only the renewed one still allows the end.
+    clock.0.store(2_500, Ordering::SeqCst);
     f.final_text();
     f.finish();
     assert!(matches!(
@@ -710,6 +717,15 @@ async fn budget_other_key_dictation_uses_only_the_replacement() {
         .collect();
     assert_eq!(unused.len(), 1);
     assert_eq!(unused[0].1["admission_id"], initial["admission_id"]);
+    let id = |wanted: fn(&serde_json::Value) -> bool| {
+        let (_, request) = calls.iter().find(|(_, request)| wanted(request)).unwrap();
+        request["admission_id"].as_str().unwrap()
+    };
+    let replacement = id(|request| request["other_key"].is_object());
+    let renewal = id(|request| request["mode"] == "renew");
+    assert_eq!(renewal, format!("{replacement}/renew/1"));
+    assert_eq!(record.admission.admission.id, replacement);
+    assert_eq!(record.renewal_sequence, 1);
 }
 
 #[tokio::test(start_paused = true)]

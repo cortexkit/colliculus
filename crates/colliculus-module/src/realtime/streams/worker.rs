@@ -719,7 +719,9 @@ impl Streams {
             });
         lease.sequence += 1;
         renewal.decision_id = None;
-        renewal.admission_id = format!("{}/renew/{}", request.admission_id, lease.sequence);
+        // Another key may have taken over, so this isn't always the id in `request`.
+        let original = admission.admission.id.clone();
+        renewal.admission_id = format!("{original}/renew/{}", lease.sequence);
         let remaining = Duration::from_millis(
             valid_until
                 .min(budget_at)
@@ -730,7 +732,7 @@ impl Streams {
         let now = self.inputs.clock.now_ms();
         match answer {
             Ok(Ok(mut renewed)) if now < valid_until && renewed.account == admission.account => {
-                renewed.admission.id.clone_from(&request.admission_id);
+                renewed.admission.id = original;
                 self.store
                     .update_admission(record_id, renewed.clone(), lease.sequence)?;
                 *admission = renewed;

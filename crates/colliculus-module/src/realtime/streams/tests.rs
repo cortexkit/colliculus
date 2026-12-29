@@ -120,7 +120,9 @@ impl RoutingService for Peers {
             0 => 9999999999999_u64,
             value => value,
         };
-        let credential = if request.other_key.is_some() {
+        // A further admission's id ends in a digest, and its renewals name it.
+        let replacement = request.other_key.is_some() || request.admission_id.contains("/k-");
+        let credential = if replacement {
             "second-reference"
         } else {
             "invented-credential"
