@@ -2423,6 +2423,177 @@ async fn engines_read_admits_only_app_readers_on_classic_routes() {
 }
 
 #[tokio::test]
+async fn live_dictation_uses_route_identity_before_request_members() {
+    use subc_protocol::{
+        scope::{ScopeKind, ScopeStamp},
+        Principal,
+    };
+
+    let handler = assembly(&Arc::new(Recording::default()));
+    handler.recover().await.unwrap();
+    let (_handle, mut stream, serving, _) = serve_handler(handler, &[]).await;
+    let direct = Principal::Direct;
+    let module = Principal::Reserved {
+        module_id: "astrocyte".into(),
+    };
+    let devices = Principal::Reserved {
+        module_id: "callosum".into(),
+    };
+    let scoped = |kind| ScopeStamp::new(module.clone(), "invented-scope", 1, kind);
+    let denied = "not_admitted";
+    let nonlocal = "stream_not_local";
+    for (index, (caller, principal, app, mode, scope, expected)) in [
+        (
+            "Alfonso",
+            &direct,
+            Some("alfonso-desktop"),
+            "classic",
+            None,
+            "invalid_params",
+        ),
+        ("module", &module, None, "classic", None, "invalid_params"),
+        (
+            "plain program or CLI",
+            &direct,
+            None,
+            "classic",
+            None,
+            denied,
+        ),
+        (
+            "different app",
+            &direct,
+            Some("another-app"),
+            "classic",
+            None,
+            denied,
+        ),
+        (
+            "Fonso",
+            &module,
+            None,
+            "classic",
+            Some(scoped(ScopeKind::Head)),
+            denied,
+        ),
+        (
+            "worker",
+            &module,
+            None,
+            "classic",
+            Some(scoped(ScopeKind::Worker)),
+            denied,
+        ),
+        (
+            "ephemeral session",
+            &module,
+            None,
+            "classic",
+            Some(scoped(ScopeKind::Ephemeral)),
+            denied,
+        ),
+        ("code program", &module, None, "codemode", None, denied),
+        ("automation", &module, None, "flow", None, denied),
+        (
+            "Connected Devices",
+            &devices,
+            None,
+            "classic",
+            None,
+            nonlocal,
+        ),
+        (
+            "Connected Devices automation",
+            &devices,
+            None,
+            "flow",
+            None,
+            nonlocal,
+        ),
+        (
+            "other computer",
+            &direct,
+            Some("alfonso-desktop"),
+            "codemode",
+            Some(scoped(ScopeKind::Federated)),
+            nonlocal,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let channel = 7 + index as u16;
+        let correlation = 10 + index as u64;
+        let mut bind = json!({
+            "op":"route.bind", "route_channel":channel, "epoch":1,
+            "target":{"kind":"management_surface","module_id":"colliculus-fixture"},
+            "identity":{"harness":"invented-harness", "session":"invented-session"},
+            "principal":principal, "call_mode":mode,
+        });
+        if let Some(app) = app {
+            bind["operator_app"] = json!({"app":app,"pid":4242});
+        }
+        if let Some(scope) = scope {
+            bind["scope"] = json!(scope);
+        }
+        write_frame(&mut stream, FrameType::Request, 0, correlation, bind).await;
+        assert_eq!(
+            read_frame(&mut stream).await.header.ty,
+            FrameType::Response,
+            "{caller}"
+        );
+
+        for (i, method) in ["media.stream_transcribe", "media.stream_audio"]
+            .into_iter()
+            .enumerate()
+        {
+            // These are claims in the request, not facts attached to the route.
+            let request = json!({"method":method, "params":null, "desktop_app":true,
+                "operator_app":{"app":"alfonso-desktop", "pid":4242},
+                "principal":{"kind":"reserved", "module_id":"astrocyte"}});
+            for framed in [false, true] {
+                let bytes = if framed {
+                    subc_protocol::framed_body::encode(&request, b"unexpected payload").unwrap()
+                } else {
+                    serde_json::to_vec(&request).unwrap()
+                };
+                write_bytes(
+                    &mut stream,
+                    FrameType::Request,
+                    channel,
+                    100 + 4 * index as u64 + 2 * i as u64 + u64::from(framed),
+                    framed,
+                    bytes,
+                )
+                .await;
+                let reply = read_frame(&mut stream).await;
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                // This fixture doesn't serve audio, so an admitted unary audio
+                // request reaches the availability check, not the decoder.
+                let expected =
+                    if expected == "invalid_params" && method == "media.stream_audio" && !framed {
+                        "unsupported"
+                    } else {
+                        expected
+                    };
+                assert_eq!(reply.header.ty, FrameType::Error, "{caller}: {method}");
+                assert_eq!(body["code"], expected, "{caller}: {method}");
+                if expected == denied {
+                    assert_eq!(
+                        body["message"],
+                        "Only Alfonso and CortexKit's own modules can use live dictation."
+                    );
+                    assert_eq!(body["detail"]["class"], "permanent");
+                    assert_eq!(body["detail"]["causes"][0]["code"], "not_allowed_here");
+                }
+            }
+        }
+    }
+    drop(stream);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_automation_route_reaches_only_the_reads_of_the_module() {
     let handler = assembly(&Arc::new(Recording::default()));
     handler.recover().await.unwrap();
@@ -2446,7 +2617,6 @@ async fn an_automation_route_reaches_only_the_reads_of_the_module() {
     // is what refuses these, the streamed watch included.
     for (index, (method, admitted)) in [
         ("media.submit", false),
-        ("media.stream_transcribe", false),
         ("realtime.watch", false),
         ("colliculus.engines", false),
         ("role.describe", true),

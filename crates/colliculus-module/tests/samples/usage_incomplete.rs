@@ -195,33 +195,34 @@ async fn dictation_record() -> UsageRecord {
     }))]).with_measurements(vec![json!({
         "role":"input_audio", "unit":"second", "quantity":"1", "measure":"billed", "source":"vendor_reply"
     })])).await.unwrap();
-    subject.open_stream("direct", json!({
+    let handler = subject.handler().await;
+    subject.fixtures.live.prepare(STREAM, "direct", ID);
+    let open = serde_json::to_vec(&json!({"method":"media.stream_transcribe", "params":{
         "stream_id":ID, "model":STREAM, "format":FORMAT, "decision_id":"example-dictation-selection"
-    })).await.unwrap();
-    call(
-        &subject,
-        "direct",
-        "media.stream_audio",
-        json!({"stream_id":ID,"seq":0,"data":STANDARD.encode([0;32])}),
-    )
-    .await;
-    call(
-        &subject,
-        "direct",
-        "media.stream_audio",
-        json!({"stream_id":ID,"seq":1,"end":true}),
-    )
-    .await;
-    let answer = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(answer) = subject.poll_stream("direct", ID).await.unwrap().answer {
-                break answer;
-            }
-            tokio::task::yield_now().await;
+    }}))
+    .unwrap();
+    let audio = async {
+        for params in [
+            json!({"stream_id":ID,"seq":0,"data":STANDARD.encode([0;32])}),
+            json!({"stream_id":ID,"seq":1,"end":true}),
+        ] {
+            let body = serde_json::to_vec(&json!({"method":"media.stream_audio", "params":params}))
+                .unwrap();
+            assert!(matches!(
+                handler.request_as_desktop_app(&body).await,
+                subc_client_rs::HandlerOutcome::Response(_)
+            ));
         }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(handler.request_as_desktop_app(&open), audio)
     })
     .await
     .expect("dictation did not end");
+    let subc_client_rs::HandlerOutcome::Response(bytes) = result else {
+        panic!("desktop dictation was refused");
+    };
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(answer["result"]["segments"][0]["text"], "Example dictation");
     let [record] = <[UsageRecord; 1]>::try_from(read(&subject).await).unwrap();
     assert_eq!(record.stream_id.as_deref(), Some(ID));

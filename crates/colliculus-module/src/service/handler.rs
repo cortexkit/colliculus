@@ -142,6 +142,31 @@ fn check_management_mode(mode: &CallMode, op: &str) -> Result<(), Refusal> {
     ))
 }
 
+fn is_live_dictation(op: &str) -> bool {
+    matches!(op, "media.stream_transcribe" | "media.stream_audio")
+}
+
+fn check_dictation_caller(
+    principal: &str,
+    scope: Option<&ScopeStamp>,
+    desktop_app: bool,
+    mode: &CallMode,
+) -> Result<(), Refusal> {
+    crate::realtime::check_local(principal, scope)?;
+    // A module carrying a session scope is acting for that session, not itself.
+    if scope.is_none()
+        && matches!(mode, CallMode::Classic)
+        && (desktop_app || principal.starts_with("reserved:"))
+    {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "not_admitted".into(),
+        "Only Alfonso and CortexKit's own modules can use live dictation.".into(),
+        RefusalDetail::new(RefusalClass::Permanent),
+    ))
+}
+
 pub use colliculus_core::context::DESKTOP_APP_READER;
 const DESKTOP_APP: &str = "alfonso-desktop";
 
@@ -1012,8 +1037,8 @@ impl Handler {
         params: Value,
         payload: Option<&[u8]>,
     ) -> Result<Value, Refusal> {
-        if matches!(op, "media.stream_transcribe" | "media.stream_audio") {
-            crate::realtime::check_local(principal, scope)?;
+        if is_live_dictation(op) {
+            check_dictation_caller(principal, scope, desktop_app, &CallMode::Classic)?;
         }
         let services = &self.0.services;
         if payload.is_some() && op != "media.upload_append" {
@@ -1740,7 +1765,11 @@ impl ModuleHandler for Handler {
                 None => (serde_json::from_slice(&body).map_err(|_| invalid("request"))?, None),
             };
             log = self.request_log(&caller.principal, &request);
-            check_management_mode(&caller.call_mode, &request.method)?;
+            if is_live_dictation(&request.method) {
+                check_dictation_caller(&caller.principal, caller.scope.as_ref(), caller.desktop_app, &caller.call_mode)?;
+            } else {
+                check_management_mode(&caller.call_mode, &request.method)?;
+            }
             // Only tool calls may use this principal for jobs once it is reserved.
             // Decode the envelope first so malformed frames keep their normal error.
             if self.0.image_tools_enabled && caller.principal == colliculus_core::jobs::TOOL_PRINCIPAL {
@@ -1752,7 +1781,6 @@ impl ModuleHandler for Handler {
             }
             if payload.is_none() {
                     if request.method == "media.stream_transcribe" {
-                        crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
                         return loop {
                             tokio::select! {

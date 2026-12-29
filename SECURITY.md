@@ -44,6 +44,8 @@ supervised by the local CortexKit daemon, in the user's own account.
   Tracker's decision, and is refused when the Tracker doesn't answer. A
   person's own voice messages, dictation and calls go ahead in that case, so a
   spending limit doesn't hold for them during a Tracker outage.
+- **Live dictation.** Only the Alfonso desktop app and CortexKit's own modules
+  on this computer can use live dictation; Connected Devices can't.
 - **Privacy choices.** The user chooses for each kind of media whether it stays
   on their devices. Voice and Media itself then refuses to send that kind to a
   cloud engine, whichever app asks: it asks for no approval, reads no key and

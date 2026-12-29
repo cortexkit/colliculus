@@ -63,6 +63,14 @@ impl colliculus_core::budget::KeyList for Peers {
 }
 #[async_trait]
 impl RoutingService for Peers {
+    async fn startup(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    async fn settle(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     async fn capability_groups(&self) -> Option<Vec<String>> {
         Some(self.role_describe().await.unwrap().capabilities)
     }
