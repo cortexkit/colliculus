@@ -148,10 +148,10 @@ esac
         self.assertIn("--causes differs from", self.verify().stderr)
         self.assertFalse(self.archive.with_suffix(".zip.sha256").exists())
 
-    def mac_app(self, *left_out):
+    def mac_app(self, *left_out, target="darwin-arm64"):
         """A ZIP laid out like the one from the shared step that makes the macOS app."""
         self.archive.parent.mkdir(exist_ok=True)
-        path = self.archive.parent / "ck-colliculus-darwin-arm64.zip"
+        path = self.archive.parent / f"ck-colliculus-{target}.zip"
         contents = "Voice and Media.app/Contents"
         with ZipFile(path, "w") as archive:
             for name, source in {
@@ -192,8 +192,8 @@ esac
 
     def release(self):
         """A finished release folder, as a run started by hand leaves it."""
-        archive = self.mac_app()
-        self.write_checksum(archive)
+        for target in ("darwin-arm64", "darwin-x64"):
+            self.write_checksum(self.mac_app(target=target))
         for target in ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
             name = "ck-colliculus.exe" if target.startswith("windows-") else "ck-colliculus"
             executable(self.root / name, "true\n")

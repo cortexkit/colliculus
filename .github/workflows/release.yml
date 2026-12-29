@@ -104,6 +104,11 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             host: aarch64-apple-darwin
+          # Built and signed on Apple silicon, then started on an Intel Mac below.
+          - target: darwin-x64
+            runner: macos-latest
+            host: aarch64-apple-darwin
+            rust_target: x86_64-apple-darwin
           - target: linux-x64
             runner: ubuntu-latest
             host: x86_64-unknown-linux-gnu
@@ -124,7 +129,7 @@ jobs:
       RELEASE_TARGET: ${{ matrix.target }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-      RUST_TARGET: ${{ matrix.host }}
+      RUST_TARGET: ${{ matrix.rust_target || matrix.host }}
       # A fixed version, so a Rust release can't change or stop ours. CI builds with
       # the newest one; raise this when that has been green for a while.
       RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
@@ -138,7 +143,7 @@ jobs:
           persist-credentials: false
 
       - name: Install native Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -168,8 +173,8 @@ jobs:
 
       - name: Build and verify the ck-colliculus commit stamp
         run: |
-          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
-            arm64:ARM64|x64:X64) ;;
+          case "$RELEASE_TARGET:$RUNNER_ARCH" in
+            *-arm64:ARM64|*-x64:X64|darwin-x64:ARM64) ;;
             *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
           esac
           bash scripts/release-build.sh
@@ -179,7 +184,7 @@ jobs:
         with:
           manifest-paths: crates/colliculus-module/Cargo.toml
           # Zig links the Linux programs and adds its own libraries to them.
-          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          target: ${{ matrix.rust_target || matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
           linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: Voice and Media
           output: target/THIRD-PARTY-NOTICES.md
@@ -220,7 +225,7 @@ jobs:
         uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
         with:
           module-id: colliculus
-          program: target/release/ck-colliculus
+          program: target/${{ matrix.rust_target || matrix.host }}/release/ck-colliculus
           version: ${{ needs.verify.outputs.version }}
           notices: target/THIRD-PARTY-NOTICES.md
           output: target/macos-app
@@ -274,7 +279,7 @@ jobs:
           mode: check
           manifest-paths: crates/colliculus-module/Cargo.toml
           # Zig links the Linux programs and adds its own libraries to them.
-          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          target: ${{ matrix.rust_target || matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
           linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: Voice and Media
           archive: target/release-assets/ck-colliculus-${{ matrix.target }}.zip
@@ -289,10 +294,18 @@ jobs:
           if-no-files-found: error
 
   oldest-macos:
-    name: Run the macOS program on macOS 15
+    name: Run the ${{ matrix.target }} program on macOS 15
     needs: [verify, build]
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v5
         with:
@@ -301,14 +314,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: build-darwin-arm64
+          name: build-${{ matrix.target }}
           path: target/release-assets
 
       - name: Run the packaged program
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-        run: python3 scripts/release/assets.py verify-target target/release-assets darwin-arm64 "$RELEASE_VERSION" "$RELEASE_REVISION"
+        run: python3 scripts/release/assets.py verify-target target/release-assets ${{ matrix.target }} "$RELEASE_VERSION" "$RELEASE_REVISION"
 
   assemble:
     name: Verify all assets and generate the release manifest

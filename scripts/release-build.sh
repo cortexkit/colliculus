@@ -26,6 +26,10 @@ if [[ "$platform" == Linux ]]; then
     # Pin the linker sysroot so AWS-LC and SQLite cannot pick up the runner's glibc.
     build=(zigbuild --locked --release --target "$rust_target.2.28")
     artifact_dir="target/$rust_target/release"
+elif [[ "$platform" == Darwin && -n "${RUST_TARGET:-}" ]]; then
+    # The program for Intel is built on Apple silicon, too, and probed through Rosetta.
+    build+=(--target "$RUST_TARGET")
+    artifact_dir="target/$RUST_TARGET/release"
 fi
 CARGO_TARGET_DIR=target cargo "${build[@]}" -p colliculus-module --bin ck-colliculus
 
