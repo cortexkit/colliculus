@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
+    account_release::AccountReleaseRequest,
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::AccountObserveRequest,
     refusals::{retry_class, RetryClass},
@@ -29,6 +30,7 @@ pub fn migrations() -> &'static [Migration] {
     service::MIGRATIONS
 }
 
+pub mod other_key;
 mod service;
 pub(crate) use service::{forget_job, forget_jobless, job_finish_owed};
 pub use service::{AdmissionState, AdmissionWork, Routing};
@@ -71,6 +73,20 @@ pub trait RoutingService: Send + Sync {
     async fn account_for(&self, _request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         Err(not_implemented("route.account_for"))
     }
+    /// Return an unused admission without reporting that any work ran on it.
+    async fn account_release(&self, _request: AccountReleaseRequest) -> Result<(), Refusal> {
+        Err(not_implemented("route.account_release"))
+    }
+    /// Replace the durable admission of an unstarted job.
+    async fn replace_job_key(
+        &self,
+        _replacement: other_key::Replacement,
+    ) -> Option<AccountForAnswer> {
+        None
+    }
+    async fn job_key_search(&self, _admission_id: &str) -> Option<other_key::JobSearch> {
+        None
+    }
     async fn account_observe(
         &self,
         _request: AccountObserveRequest,
@@ -107,7 +123,16 @@ pub trait RoutingService: Send + Sync {
 
 /// A call-owned routing service with nonblocking handoff at lane commit points.
 /// Dropping a completion receiver must not cancel work already handed off.
+#[async_trait]
 pub trait ScopedRouting: RoutingService {
+    /// Install the grant only if the job can still take ownership of it.
+    async fn replace_scoped_key(
+        &self,
+        _replacement: other_key::Replacement,
+        _keep: other_key::KeepGrant,
+    ) -> Option<AccountForAnswer> {
+        None
+    }
     /// The handle enforces the admission timeout and owns any late grant.
     fn enqueue_account_for(
         &self,

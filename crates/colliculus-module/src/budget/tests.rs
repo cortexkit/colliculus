@@ -200,6 +200,50 @@ pub(crate) fn key_limit(credential_id: &str) -> SpendLimit {
     .with_id(credential_id)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherKeyDenial {
+    Exhausted,
+    Wider,
+    Pending,
+}
+
+impl OtherKeyDenial {
+    pub(crate) const CASES: [(bool, Self); 4] = [
+        (false, Self::Exhausted),
+        (true, Self::Exhausted),
+        (true, Self::Wider),
+        (true, Self::Pending),
+    ];
+
+    pub(crate) fn verdicts(self, first: &str) -> Vec<Verdict> {
+        let first = key_limit(first);
+        match self {
+            Self::Exhausted => vec![
+                Verdict::Refuse { limit: first },
+                Verdict::Refuse {
+                    limit: key_limit("second-reference"),
+                },
+            ],
+            Self::Wider => vec![
+                Verdict::Refuse { limit: first },
+                Verdict::Refuse { limit: limit() },
+            ],
+            Self::Pending => vec![Verdict::Pending {
+                limit: first,
+                card_id: "fixture-card".into(),
+            }],
+        }
+    }
+
+    pub(crate) fn questions(self, offered: bool) -> (usize, usize) {
+        match (self, offered) {
+            (_, false) | (Self::Pending, true) => (1, 1),
+            (Self::Exhausted, true) => (3, 2),
+            (Self::Wider, true) => (2, 2),
+        }
+    }
+}
+
 /// The other computers' totals couldn't be read, so nobody knows whether the
 /// limit is reached.
 pub(crate) fn unsynced() -> SpendLimit {

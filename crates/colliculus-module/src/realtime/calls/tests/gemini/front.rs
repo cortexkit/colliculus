@@ -22,6 +22,7 @@ pub(in crate::realtime::calls::tests) struct LiveFixture {
     pub calls: Arc<Calls>,
     pub inputs: Arc<RecordingContextInputs>,
     pub routing: RecordingRoutingPeer,
+    pub(super) routing_fake: RoutingPeerFake,
     pub vault: Arc<RecordingVault>,
     pub clock: Arc<TestClock>,
     pub trust: Arc<crate::catalog::fake::ScriptedTrust>,
@@ -110,6 +111,7 @@ impl LiveFixture {
         let store = Arc::new(Mutex::new(store));
         let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
         let routing = RecordingRoutingPeer::new();
+        let routing_fake = RoutingPeerFake::new(routing.clone());
         let vault = Arc::new(RecordingVault::new());
         let trust = crate::catalog::fake::ScriptedTrust::verified();
         let inputs = Arc::new(RecordingContextInputs::new());
@@ -128,7 +130,7 @@ impl LiveFixture {
         let calls = Calls::new(StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
-            routing: Arc::new(RoutingPeerFake::new(routing.clone()).client()),
+            routing: Arc::new(routing_fake.client()),
             vault: Arc::new(ScopedVault::new(vault.clone())),
             catalog: Arc::new(CatalogService::new(
                 store,
@@ -153,6 +155,7 @@ impl LiveFixture {
             calls: Arc::new(calls),
             inputs,
             routing,
+            routing_fake,
             vault,
             clock,
             trust,

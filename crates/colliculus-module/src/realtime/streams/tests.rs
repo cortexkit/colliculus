@@ -55,6 +55,8 @@ struct Peers {
     other_account: AtomicBool,
     /// The account has more keys than the one that is chosen here.
     several_keys: AtomicBool,
+    other_key: AtomicBool,
+    other_key_gate: Mutex<Option<Arc<Notify>>>,
 }
 impl colliculus_core::budget::KeyList for Peers {
     fn only_key(&self, _: &str, _: &str) -> Option<String> {
@@ -75,7 +77,19 @@ impl RoutingService for Peers {
             .lock()
             .unwrap()
             .push(("admit".into(), serde_json::to_value(&request).unwrap()));
-        let admission_gate = self.admission_gate.lock().unwrap().clone();
+        if request.other_key.as_ref().is_some_and(|other| {
+            other
+                .limited_keys
+                .iter()
+                .any(|key| key == "second-reference")
+        }) {
+            return Err(permanent("no_other_key"));
+        }
+        let admission_gate = if request.other_key.is_some() {
+            self.other_key_gate.lock().unwrap().clone()
+        } else {
+            self.admission_gate.lock().unwrap().clone()
+        };
         if let Some(gate) = admission_gate {
             gate.notified().await;
         }
@@ -98,12 +112,27 @@ impl RoutingService for Peers {
             0 => 9999999999999_u64,
             value => value,
         };
+        let credential = if request.other_key.is_some() {
+            "second-reference"
+        } else {
+            "invented-credential"
+        };
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
-            "account":{"provider":request.provider,"account_id":account,"credential_id":"invented-credential","method":"api_key"},
+            "account":{"provider":request.provider,"account_id":account,"credential_id":credential,"method":"api_key"},
             "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":lease,"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
+    }
+    async fn account_release(
+        &self,
+        request: cortexkit_role_routing::account_release::AccountReleaseRequest,
+    ) -> Result<(), Refusal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("release".into(), serde_json::to_value(request).unwrap()));
+        Ok(())
     }
     async fn account_observe(
         &self,
@@ -130,11 +159,15 @@ impl RoutingPeer for Peers {
     async fn role_describe(
         &self,
     ) -> Result<cortexkit_role_routing::describe::RoleDescribe, Refusal> {
-        Ok(
-            cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
-                .with_capability("observe_backoff")
-                .with_capability("observe_credential_refused"),
-        )
+        let mut describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
+            .with_capability("observe_backoff")
+            .with_capability("observe_credential_refused");
+        if self.other_key.load(Ordering::SeqCst) {
+            describe = describe
+                .with_capability("media_other_key")
+                .with_capability("account_release");
+        }
+        Ok(describe)
     }
 }
 #[async_trait]

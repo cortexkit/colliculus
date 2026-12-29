@@ -3,9 +3,10 @@ use crate::peers::RoutingClient;
 use colliculus_core::{
     clock::Clock,
     routing::{
-        check_renewal, report_refusal, served_observation, AdmissionState, AdmissionWork,
-        ObserveDelivery, ReportRefusal, RoutingService, ADMISSION_ANSWER, LATE_REPORTS_MS,
-        REPORT_WAIT_MS,
+        check_renewal,
+        other_key::{self, KeepGrant, Replacement},
+        report_refusal, served_observation, AdmissionState, AdmissionWork, ObserveDelivery,
+        ReportRefusal, RoutingService, ADMISSION_ANSWER, LATE_REPORTS_MS, REPORT_WAIT_MS,
     },
 };
 use cortexkit_role_media::errors::{routing_refusal_class, Failure, Refusal, RefusalClass};
@@ -35,6 +36,7 @@ type Grant = Result<AccountForAnswer, Refusal>;
 
 pub(super) enum Command {
     Admit(Box<AccountForRequest>, Instant, Reply<AccountForAnswer>),
+    OtherKey(Replacement, KeepGrant, Reply<AccountForAnswer>),
     Live(String, Reply<AccountForAnswer>),
     Observe(Box<AccountObserveRequest>, Reply<ObserveDelivery>),
     Served(String, Reply<()>),
@@ -79,6 +81,13 @@ type Tasks<T> = FuturesUnordered<BoxFuture<'static, T>>;
 
 enum Done {
     Admit(Box<AccountForRequest>, Reply<AccountForAnswer>, Box<Grant>),
+    OtherKey(
+        Replacement,
+        KeepGrant,
+        Box<AccountForRequest>,
+        Reply<AccountForAnswer>,
+        Option<Box<AccountForAnswer>>,
+    ),
     Unknown(BoxFuture<'static, ()>),
     Renew(String, Box<Grant>),
     /// The permission ran out. True means that the job goes on without it.
@@ -290,13 +299,14 @@ impl Service {
         match command {
             Command::Close => self.closing = true,
             Command::Admit(request, deadline, reply) => self.admit(request, deadline, reply),
+            Command::OtherKey(replacement, keep, reply) => self.other_key(replacement, keep, reply),
             Command::Live(job, reply) => {
                 let result = self
                     .admissions
                     .values()
-                    .find(|row| row.request.conversation_key == job)
-                    .filter(|row| {
-                        row.release.is_none()
+                    .find(|row| {
+                        row.request.conversation_key == job
+                            && row.release.is_none()
                             && !row.outlived
                             && settings.clock.now_ms() < row.expires_at()
                     })
@@ -317,6 +327,47 @@ impl Service {
                 .boxed(),
             ),
         }
+    }
+
+    fn other_key(&self, replacement: Replacement, keep: KeepGrant, reply: Reply<AccountForAnswer>) {
+        let Some(old) = self
+            .admissions
+            .get(&replacement.current_id)
+            .filter(|row| self.can_replace(row))
+        else {
+            let _ = reply.send(Err(lapsed()));
+            return;
+        };
+        let question = Box::new(replacement.question(&old.request));
+        let settings = self.settings.clone();
+        self.active.push(async move {
+            let client = settings.client.clone();
+            let outbound = (*question).clone();
+            let mut answer = async move { other_key::ask(&client, outbound).await }.boxed();
+            tokio::select! {
+                biased;
+                _ = time::sleep_until(replacement.until) => {
+                    let _ = reply.send(Err(unavailable()));
+                    // A late answer may still hold a pin, but must never take
+                    // the place of the job's known admission.
+                    Done::Unknown(async move {
+                        if answer.await.is_some() {
+                            other_key::release(&settings.client, replacement.can_release, &question.admission_id).await;
+                        }
+                    }.boxed())
+                }
+                grant = &mut answer => Done::OtherKey(replacement, keep, question, reply, grant.map(Box::new)),
+            }
+        }.boxed());
+    }
+
+    fn can_replace(&self, row: &Admission) -> bool {
+        !self.closing
+            && !row.started
+            && !row.outlived
+            && !row.lapsing
+            && row.release.is_none()
+            && self.settings.clock.now_ms() < row.expires_at()
     }
 
     fn admit(
@@ -399,6 +450,45 @@ impl Service {
                 }
             },
             Done::Unknown(late) => self.late.push(late),
+            Done::OtherKey(replacement, keep, question, reply, grant) => {
+                let Some(grant) = grant else {
+                    let _ = reply.send(Err(unavailable()));
+                    return;
+                };
+                let now = self.settings.clock.now_ms();
+                let kept = !reply.is_closed()
+                    && replacement.accepts(&question, &grant, now)
+                    && self
+                        .admissions
+                        .get(&replacement.current_id)
+                        .is_some_and(|row| self.can_replace(row))
+                    && keep(&grant);
+                let (unused, result) = if kept {
+                    self.admissions.insert(
+                        grant.admission.id.clone(),
+                        Admission::new(*question, (*grant).clone(), now),
+                    );
+                    self.admissions.remove(&replacement.current_id);
+                    (replacement.current_id, Ok(*grant))
+                } else {
+                    (question.admission_id, Err(lapsed()))
+                };
+                let settings = self.settings.clone();
+                self.active.push(
+                    async move {
+                        let _ = time::timeout_at(
+                            replacement
+                                .until
+                                .min(Instant::now() + Duration::from_millis(REPORT_WAIT_MS)),
+                            other_key::release(&settings.client, replacement.can_release, &unused),
+                        )
+                        .await;
+                        let _ = reply.send(result);
+                        Done::Other
+                    }
+                    .boxed(),
+                );
+            }
             Done::Renew(id, result) => self.renewed(&id, *result),
             Done::Lapsed(id, goes_on) => {
                 let now = self.settings.clock.now_ms();
@@ -581,6 +671,7 @@ impl Service {
             let mut request = row.request.clone();
             request.mode = Some(AccountMode::Renew);
             request.decision_id = None;
+            request.other_key = None;
             request.expected_pin = Some(ExpectedPin {
                 id: row.answer.pin.id.clone(),
                 generation: row.answer.pin.generation,

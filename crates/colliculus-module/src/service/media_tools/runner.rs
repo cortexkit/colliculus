@@ -3116,6 +3116,122 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn budget_other_key_media_order_keeps_its_refusal_or_stores_the_rebound_hold() {
+        use crate::budget::tests::{key_limit, Fake, OtherKeyDenial as Denial};
+        use colliculus_core::{jobs::KeyCheck, routing::other_key};
+        use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};
+
+        struct Router(bool);
+        #[async_trait]
+        impl RoutingService for Router {
+            async fn capability_groups(&self) -> Option<Vec<String>> {
+                Some(if self.0 {
+                    vec!["media_other_key".into()]
+                } else {
+                    vec![]
+                })
+            }
+        }
+        let grant = |id: &str, key: &str| {
+            serde_json::from_value::<AccountForAnswer>(json!({
+            "admission":{"id":id,"state":"active"},
+            "account":{"provider":"fixture","account_id":"fixture-account","credential_id":key,"method":"api_key"},
+            "pin":{"id":"fixture-pin","generation":1,"affinity_expires_at_ms":1000,"admission_valid_until_ms":1000,"lease_valid_until_ms":1000,"mode":"admit"},
+            "reason":{"code":"headroom","decision_id":"fixture-decision","policy_version":"1","quota_age_band":"fresh"}
+        })).unwrap()
+        };
+        let mut baseline = None;
+        for (offered, denial) in std::iter::once((true, None))
+            .chain(Denial::CASES.map(|(offered, denial)| (offered, Some(denial))))
+        {
+            let f = Fixture::new();
+            let verdicts = denial.map_or_else(
+                || {
+                    vec![
+                        Verdict::Refuse {
+                            limit: key_limit("first-reference"),
+                        },
+                        Verdict::allow_with_hold("moving-order-hold", 60_000),
+                    ]
+                },
+                |denial| denial.verdicts("first-reference"),
+            );
+            let peer = Fake::new(verdicts);
+            peer.capabilities
+                .lock()
+                .unwrap()
+                .push(cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY);
+            let mut tools = f.tools();
+            tools.budget = peer.client();
+            let mut task = f.seed(&tools, 1);
+            asks_first(&mut task);
+            tools.save_task(&mut task).unwrap();
+            let mut check: Arc<dyn KeyCheck> = TaskKeyCheck::new(
+                tools.budget.clone(),
+                tools.tasks.clone(),
+                tools.actions.clone(),
+                &task,
+            )
+            .unwrap();
+            let mut admission = grant("initial", "first-reference");
+            let original = AccountForRequest::new("fixture", "example", &task.id, "initial");
+            let mut routed = 0;
+            let result = other_key::check(
+                &mut check,
+                &Router(offered),
+                f.clock.as_ref(),
+                &mut admission,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                |replacement| {
+                    routed += 1;
+                    if routed == 2 {
+                        assert_eq!(
+                            replacement.limited_keys,
+                            ["first-reference", "second-reference"]
+                        );
+                        return std::future::ready(None);
+                    }
+                    assert_eq!(replacement.limited_keys, ["first-reference"]);
+                    let question = replacement.question(&original);
+                    std::future::ready(Some(grant(
+                        question.admission_id.as_str(),
+                        "second-reference",
+                    )))
+                },
+                |_, _, _| std::future::ready(()),
+            )
+            .await;
+            let stored = tools.tasks.get(&task.id).unwrap().unwrap();
+            let asked = peer.asked();
+            if let Some(denial) = denial {
+                let failure = result.unwrap_err();
+                let (routes, checks) = denial.questions(offered);
+                assert_eq!(routed, routes - 1);
+                assert_eq!(asked.len(), checks);
+                assert!(stored.hold_id.is_none());
+                match (offered, denial) {
+                    (false, _) => baseline = Some(serde_json::to_vec(&failure).unwrap()),
+                    (true, Denial::Exhausted) => {
+                        assert_eq!(Some(serde_json::to_vec(&failure).unwrap()), baseline)
+                    }
+                    (_, Denial::Wider) => assert_eq!(failure.code, "spend_limit_reached"),
+                    (_, Denial::Pending) => assert_eq!(failure.code, "spend_check_unavailable"),
+                }
+                continue;
+            }
+            assert!(result.unwrap());
+            assert_eq!(routed, 1);
+            assert_eq!(admission.account.credential_id, "second-reference");
+            assert_eq!(stored.hold_id, Some(Hold::legacy("moving-order-hold")));
+            assert_eq!(stored.run.hold_expires_at_ms, Some(60_000));
+            assert_eq!(asked.len(), 2);
+            let mut repeat = asked[0].clone();
+            repeat["credential_id"] = json!("second-reference");
+            assert_eq!(asked[1], repeat);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn budget_hold_owner_change_completes_a_fonso_orders_release() {
         use super::super::verdict::{self, Answer};
 

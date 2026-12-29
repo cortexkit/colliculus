@@ -4,6 +4,7 @@ use super::sqlite::{db, storage};
 use crate::{
     budget::{self, Approval, Budget, Hold, SpendCheck},
     clock::Clock,
+    routing::other_key::{KeyRefusal, PayingKeyCheck},
     store::Store,
 };
 use async_trait::async_trait;
@@ -22,7 +23,17 @@ pub trait KeyCheck: Send + Sync {
     ///
     /// Returns whether the owner has allowed this spend now. The attempt then has
     /// to say when it sends the job, as for a job that was allowed when submitted.
-    async fn check_until(&self, credential_id: &str, until: Instant) -> Result<bool, Failure>;
+    async fn check_paying_key_until(
+        &self,
+        credential_id: &str,
+        until: Instant,
+    ) -> Result<bool, KeyRefusal<Failure>>;
+
+    async fn check_until(&self, credential_id: &str, until: Instant) -> Result<bool, Failure> {
+        self.check_paying_key_until(credential_id, until)
+            .await
+            .map_err(|refusal| refusal.error)
+    }
 
     /// Asks with the ordinary spend check's deadline when no admission ends sooner.
     async fn check(&self, credential_id: &str) -> Result<bool, Failure> {
@@ -31,6 +42,24 @@ pub trait KeyCheck: Send + Sync {
             Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT,
         )
         .await
+    }
+}
+
+#[async_trait]
+impl PayingKeyCheck for Arc<dyn KeyCheck + '_> {
+    type Allowed = bool;
+    type Error = Failure;
+
+    fn durable_refusal(error: &Failure) -> Option<Failure> {
+        Some(error.clone())
+    }
+
+    async fn paying_key_check(
+        &mut self,
+        credential_id: &str,
+        until: Instant,
+    ) -> Result<bool, KeyRefusal<Failure>> {
+        self.check_paying_key_until(credential_id, until).await
     }
 }
 
@@ -46,12 +75,17 @@ pub(super) struct JobKeyCheck {
 
 #[async_trait]
 impl KeyCheck for JobKeyCheck {
-    async fn check_until(&self, credential_id: &str, until: Instant) -> Result<bool, Failure> {
+    async fn check_paying_key_until(
+        &self,
+        credential_id: &str,
+        until: Instant,
+    ) -> Result<bool, KeyRefusal<Failure>> {
         let Some(question) = self.question.for_key(credential_id) else {
             return Ok(false);
         };
         let until = until.min(Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT);
-        let hold = self.current_hold().map_err(store_failure)?;
+        let terminal = |error| KeyRefusal::terminal(store_failure(error));
+        let hold = self.current_hold().map_err(terminal)?;
         let expected_owner = hold.as_ref().map(|hold| hold.owner.as_str());
         match self
             .budget
@@ -59,12 +93,15 @@ impl KeyCheck for JobKeyCheck {
             .await
         {
             Ok(Approval::Allowed(hold)) => {
-                self.save(hold).map_err(store_failure)?;
+                self.save(hold).map_err(terminal)?;
                 Ok(true)
             }
             // Without an answer the job goes on, as when it was submitted.
             Ok(Approval::Unavailable | Approval::Unsupported) => Ok(false),
-            Err(limit) => Err(budget::unstarted_failure(&limit, self.clock.now_ms())),
+            Err(limit) => Err(KeyRefusal {
+                own_limit: limit.is_own_key_limit(credential_id),
+                error: budget::unstarted_failure(&limit, self.clock.now_ms()),
+            }),
         }
     }
 }

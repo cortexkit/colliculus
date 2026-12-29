@@ -1,6 +1,8 @@
 use super::{
-    check_renewal, report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal,
-    RoutingService, ADMISSION_ANSWER, LATE_REPORTS_MS, REPORT_WAIT_MS,
+    check_renewal,
+    other_key::{self, Replacement},
+    report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal, RoutingService,
+    ADMISSION_ANSWER, LATE_REPORTS_MS, REPORT_WAIT_MS,
 };
 use crate::{
     clock::Clock,
@@ -12,6 +14,7 @@ use cortexkit_role_media::errors::{
 };
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest, AccountMode, ExpectedPin},
+    account_release::AccountReleaseRequest,
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
 };
@@ -105,6 +108,8 @@ struct Admission {
     /// reports about it are left, until this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reports_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_search: Option<Box<other_key::JobSearch>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +120,34 @@ struct WaitingReport {
 }
 
 impl Admission {
+    fn new(request: AccountForRequest, answer: AccountForAnswer, now: u64) -> Self {
+        let mut row = Self {
+            request,
+            answer,
+            answered_at_ms: now,
+            renew_at_ms: None,
+            renewal_retry_at_ms: None,
+            renewal_counter: 0,
+            last_routing_code: None,
+            started: false,
+            admission_started_answered: false,
+            start_answer: None,
+            run_finished_answered: false,
+            finish_answer: None,
+            finish: None,
+            finish_attempted: false,
+            finish_due_ms: None,
+            lapsed: false,
+            served_at_ms: None,
+            waiting: Vec::new(),
+            waiting_due_ms: None,
+            reports_until_ms: None,
+            key_search: None,
+        };
+        row.schedule();
+        row
+    }
+
     fn validity(&self) -> u64 {
         if let Some(until) = self.reports_until_ms {
             until
@@ -273,6 +306,34 @@ impl Routing {
             )
             .map_err(db)?;
         Ok(())
+    }
+
+    fn keep_replacement(&self, original: &str, row: &Admission) -> Result<bool, Refusal> {
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(db)?;
+        // Usage and recovery read the job's copy, while the live lane reads the
+        // routing row. Neither may see the new admission without the other.
+        let changed = tx
+            .execute(
+                "UPDATE jobs SET admission=?2 WHERE id=?1 AND status='queued'",
+                params![
+                    row.request.conversation_key,
+                    serde_json::to_string(&row.answer).map_err(|_| storage())?
+                ],
+            )
+            .map_err(db)?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE routing_admissions SET admission_id=?2,state=?3 WHERE admission_id=?1 AND job_id=?4",
+            params![original, row.request.admission_id, serde_json::to_string(row).map_err(|_| storage())?, row.request.conversation_key],
+        ).map_err(db)?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.commit().map_err(db)?;
+        Ok(true)
     }
 
     /// Only updates: a reply that arrives after the job was deleted must not
@@ -558,6 +619,7 @@ impl Routing {
         let mut request = row.request.clone();
         request.mode = Some(AccountMode::Renew);
         request.decision_id = None;
+        request.other_key = None;
         request.expected_pin = Some(ExpectedPin {
             id: row.answer.pin.id.clone(),
             generation: row.answer.pin.generation,
@@ -800,31 +862,73 @@ impl RoutingService for Routing {
             return Ok(row.answer);
         }
         let answer = self.call_for(request.clone()).await?;
-        let mut row = Admission {
-            request,
-            answer: answer.clone(),
-            answered_at_ms: self.clock.now_ms(),
-            renew_at_ms: None,
-            renewal_retry_at_ms: None,
-            renewal_counter: 0,
-            last_routing_code: None,
-            started: false,
-            admission_started_answered: false,
-            start_answer: None,
-            run_finished_answered: false,
-            finish_answer: None,
-            finish: None,
-            finish_attempted: false,
-            finish_due_ms: None,
-            lapsed: false,
-            served_at_ms: None,
-            waiting: Vec::new(),
-            waiting_due_ms: None,
-            reports_until_ms: None,
-        };
-        row.schedule();
+        let row = Admission::new(request, answer.clone(), self.clock.now_ms());
         self.insert(&row)?;
         Ok(answer)
+    }
+
+    async fn account_release(&self, request: AccountReleaseRequest) -> Result<(), Refusal> {
+        self.peer.account_release(request).await
+    }
+
+    async fn job_key_search(&self, admission_id: &str) -> Option<other_key::JobSearch> {
+        self.admission(admission_id)
+            .ok()??
+            .key_search
+            .map(|progress| *progress)
+    }
+
+    async fn replace_job_key(&self, replacement: Replacement) -> Option<AccountForAnswer> {
+        let stopped = self.lease().ok()?;
+        if *stopped {
+            return None;
+        }
+        let can_replace = |row: &Admission| {
+            !row.started && !row.released() && !row.lapsed && self.clock.now_ms() < row.validity()
+        };
+        let question = {
+            let _gate = tokio::time::timeout_at(replacement.until, self.gate.lock())
+                .await
+                .ok()?;
+            let row = self.admission(&replacement.current_id).ok()??;
+            if !can_replace(&row) {
+                return None;
+            }
+            replacement.question(&row.request)
+        };
+        let grant = tokio::time::timeout_at(
+            replacement.until,
+            other_key::ask(self.peer.as_ref(), question.clone()),
+        )
+        .await
+        .ok()??;
+        let kept = async {
+            let _gate = tokio::time::timeout_at(replacement.until, self.gate.lock())
+                .await
+                .ok()?;
+            let old = self.admission(&replacement.current_id).ok()??;
+            if !can_replace(&old) || !replacement.accepts(&question, &grant, self.clock.now_ms()) {
+                return None;
+            }
+            let mut row = Admission::new(question.clone(), grant.clone(), self.clock.now_ms());
+            row.key_search.clone_from(&replacement.progress);
+            self.keep_replacement(&replacement.current_id, &row)
+                .ok()?
+                .then_some(())
+        }
+        .await
+        .is_some();
+        let unused = if kept {
+            &replacement.current_id
+        } else {
+            &question.admission_id
+        };
+        let _ = tokio::time::timeout_at(
+            replacement.until,
+            other_key::release(self.peer.as_ref(), replacement.can_release, unused),
+        )
+        .await;
+        kept.then_some(grant)
     }
 
     async fn account_observe(

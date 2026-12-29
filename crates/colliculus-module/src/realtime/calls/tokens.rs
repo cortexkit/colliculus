@@ -3,8 +3,9 @@
 
 use super::*;
 use colliculus_core::{
-    budget::{self, Attribution, LiveHold},
+    budget::{self, Attribution, LiveHold, LiveKeyCheck},
     jobs::PendingKey,
+    routing::other_key,
 };
 use colliculus_engines::gemini_live::LiveModel;
 
@@ -121,21 +122,29 @@ impl Calls {
     pub(super) async fn check_paying_key(
         &self,
         hold: &mut Option<LiveHold>,
-        admission: &AccountForAnswer,
+        admission: &mut AccountForAnswer,
+        route: &cortexkit_role_routing::account::AccountForRequest,
         input: &claims::TokenInput,
     ) -> Result<(), Refusal> {
-        let remaining = admission
-            .pin
-            .admission_valid_until_ms
-            .saturating_sub(self.now());
+        let unanswered = || budget::refusal(&budget::CheckRefusal::Unavailable, self.now());
         let checked = tokio::select! {
             biased;
-            _ = input.caller_left() => Err(budget::CheckRefusal::Unavailable),
+            _ = input.caller_left() => Err(unanswered()),
             result = async {
                 match hold {
                     Some(hold) => {
-                        let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
-                        hold.check_key_until(&admission.account.credential_id, until).await
+                        let routing = &self.inputs.routing;
+                        let clock = self.inputs.clock.as_ref();
+                        let until = hold.key_check_deadline();
+                        other_key::check(
+                            &mut LiveKeyCheck(hold, clock), routing.as_ref(), clock, admission, until,
+                            |replacement| super::super::observations::take_replacement(
+                                &self.inputs, route.clone(), replacement, |task| self.spawn(task),
+                            ),
+                            |old, can_release, until| super::super::observations::retire_unused(
+                                &self.inputs, old, can_release, until, |task| self.spawn(task),
+                            ),
+                        ).await
                     },
                     None => Ok(()),
                 }
@@ -143,14 +152,13 @@ impl Calls {
         };
         let checked = checked.and_then(|()| {
             if self.now() >= admission.pin.admission_valid_until_ms {
-                Err(budget::CheckRefusal::Unavailable)
+                Err(unanswered())
             } else {
                 Ok(())
             }
         });
-        checked.map_err(|limit| {
+        checked.inspect_err(|_| {
             self.release(admission.clone());
-            budget::refusal(&limit, self.now())
         })
     }
 }

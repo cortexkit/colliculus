@@ -169,6 +169,99 @@ fn finish(id: &str) -> AccountObserveRequest {
         .with_admission_id(id)
 }
 
+#[tokio::test(start_paused = true)]
+async fn routing_other_key_installs_before_release_and_disposes_grant_after_cancel() {
+    use cortexkit_role_routing::account_release::AccountReleaseAnswer;
+    for cancelled in [false, true] {
+        let mut h = Harness::new();
+        let handle = h.handle();
+        h.grant(&handle, "job", 100, 100).await;
+        let task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .replace_scoped_key(
+                        Replacement {
+                            current_id: "job".into(),
+                            limited_keys: vec!["reference-a".into()],
+                            until: Instant::now() + Duration::from_millis(80),
+                            can_release: true,
+                            progress: None,
+                        },
+                        Box::new(move |_| !cancelled),
+                    )
+                    .await
+            }
+        });
+        let rpc = h.next("route.account_for").await;
+        let next = rpc.params["admission_id"].as_str().unwrap().to_owned();
+        assert_ne!(next, "job");
+        assert_eq!(rpc.params["conversation_key"], "job");
+        assert_eq!(rpc.params["decision_id"], "selection");
+        assert_eq!(
+            rpc.params["other_key"],
+            json!({"admission_id":"job","limited_keys":["reference-a"]})
+        );
+        let cancelled_release = if cancelled {
+            let release = handle.enqueue_release(finish("job")).unwrap();
+            h.next("route.account_observe").await.accepted();
+            Some(release)
+        } else {
+            None
+        };
+        let mut new_grant = grant(&next, 1, 100, 100);
+        new_grant.account.credential_id = "reference-b".into();
+        new_grant.pin.id = "pin-b".into();
+        new_grant.pin.generation = 7;
+        rpc.answer(&new_grant);
+        let release = h.next("route.account_release").await;
+        let unused = if cancelled { &next } else { "job" };
+        assert_eq!(release.params, json!({"admission_id":unused}));
+        if cancelled {
+            cancelled_release.unwrap().await.unwrap();
+            assert!(handle.live_admission("job").await.is_err());
+        } else {
+            assert_eq!(handle.live_admission("job").await.unwrap(), new_grant);
+        }
+        release.answer(
+            &AccountReleaseAnswer::new(unused)
+                .with_state("granted")
+                .with_lease_ended(),
+        );
+        assert_eq!(
+            task.await.unwrap(),
+            (!cancelled).then_some(new_grant.clone())
+        );
+        if !cancelled {
+            tick(50).await;
+            let renewal = h.next("route.account_for").await;
+            assert_eq!(renewal.params["mode"], "renew");
+            assert_eq!(
+                renewal.params["expected_pin"],
+                json!({"id":"pin-b","generation":7})
+            );
+            assert_eq!(renewal.params["admission_id"], format!("{next}/renew/1"));
+            assert!(renewal.params.get("other_key").is_none());
+            let mut renewed = new_grant.clone();
+            renewed.admission.id = format!("{next}/renew/1");
+            renewed.pin.admission_valid_until_ms = 180;
+            renewed.pin.lease_valid_until_ms = 180;
+            renewal.answer(&renewed);
+            assert_eq!(
+                handle.live_admission("job").await.unwrap().admission.id,
+                next
+            );
+            let done = handle.enqueue_release(finish(&next)).unwrap();
+            let release = h.next("route.account_observe").await;
+            assert_eq!(release.params["admission_id"], next);
+            release.accepted();
+            done.await.unwrap();
+        }
+        h.no_requests();
+        handle.close().await;
+    }
+}
+
 async fn tick(ms: u64) {
     advance(Duration::from_millis(ms)).await;
     tokio::task::yield_now().await;

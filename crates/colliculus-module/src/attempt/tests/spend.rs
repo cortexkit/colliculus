@@ -51,7 +51,7 @@ async fn add_second_key(f: &Fixture) {
         panic!("expected a list of keys");
     };
     let mut second = keys[0].clone();
-    second.credential_id = "second-credential".into();
+    second.credential_id = "second-reference".into();
     keys.push(second);
     f.vault.script_list(vec![VaultListReply::Entries(keys)]);
     let vault = ScopedVault::new(f.vault.clone());
@@ -417,6 +417,108 @@ async fn spend_limit_sample_with_several_keys_the_question_is_repeated_for_the_c
     let id = asked[0]["request_id"].as_str().unwrap();
     let wire = fake.wire.lock().unwrap();
     astro_sample("two-keys-room", &wire, id, 105, None);
+}
+
+#[tokio::test]
+async fn budget_other_key_voice_message_uses_only_the_replacement() {
+    let fake = Fake::new([
+        Verdict::allow(),
+        Verdict::Refuse {
+            limit: key_limit("fixture-credential"),
+        },
+        Verdict::allow_with_hold("moving-hold", 500_000),
+    ]);
+    let engine = transcribing();
+    let f = Fixture::with_options(
+        engine.clone(),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            budget: fake.client(),
+            ..Default::default()
+        },
+        |peer| {
+            peer.offer_other_key();
+            peer.client()
+        },
+    )
+    .await;
+    price_audio(&f);
+    add_second_key(&f).await;
+    f.vault.allow_default_for("second-reference");
+    let id = f.submit().await;
+    f.settle().await;
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    assert_eq!(f.key_calls().len(), 1);
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2]["credential_id"], "second-reference");
+    assert_eq!(asked[0]["request_id"], asked[2]["request_id"]);
+    assert_eq!(f.routing_fake.unused_admissions(), [format!("{id}/1")]);
+    let entries = f.entries().await;
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["credential_ref"], "second-reference");
+    let started = f
+        .observations()
+        .into_iter()
+        .find(|observation| observation["kind"] == "admission_started")
+        .unwrap();
+    assert_ne!(started["admission_id"], format!("{id}/1"));
+}
+
+#[tokio::test]
+async fn budget_other_key_voice_message_stops_on_exhaustion_wider_limit_or_pending() {
+    use crate::budget::tests::OtherKeyDenial as Denial;
+    let mut baseline = None;
+    for (offered, denial) in Denial::CASES {
+        let engine = transcribing();
+        let fake = Fake::new(
+            std::iter::once(Verdict::allow()).chain(denial.verdicts("fixture-credential")),
+        );
+        let f = Fixture::with_options(
+            engine.clone(),
+            "fixture",
+            Config::default(),
+            FixtureOptions {
+                declared: true,
+                budget: fake.client(),
+                ..Default::default()
+            },
+            |peer| {
+                if offered {
+                    peer.offer_other_key();
+                }
+                peer.client()
+            },
+        )
+        .await;
+        price_audio(&f);
+        add_second_key(&f).await;
+        let id = f.submit().await;
+        f.settle().await;
+        let failure = f.status(&id).await.failure.unwrap();
+        let (routes, checks) = denial.questions(offered);
+        assert_eq!(
+            f.peer
+                .calls()
+                .iter()
+                .filter(|(method, _)| method == "route.account_for")
+                .count(),
+            routes
+        );
+        assert_eq!(fake.asked().len(), checks + 1);
+        match (offered, denial) {
+            (false, _) => baseline = Some(serde_json::to_vec(&failure).unwrap()),
+            (true, Denial::Exhausted) => {
+                assert_eq!(Some(serde_json::to_vec(&failure).unwrap()), baseline)
+            }
+            (_, Denial::Wider) => assert_eq!(failure.detail.unwrap()["scope"], "overall"),
+            (_, Denial::Pending) => assert_eq!(failure.detail.unwrap()["card_id"], "fixture-card"),
+        }
+        assert!(f.key_calls().is_empty());
+        assert!(engine.engine_inputs("fixture-model").is_empty());
+    }
 }
 
 #[tokio::test]

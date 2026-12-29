@@ -6,6 +6,7 @@ use crate::peers::{PeerTransport, RoutingClient};
 use async_trait::async_trait;
 use colliculus_core::{
     clock::Clock,
+    routing::other_key::{KeepGrant, Replacement},
     routing::{AdmissionWork, ObserveDelivery, RoutingService, ScopedRouting},
 };
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
@@ -182,7 +183,18 @@ impl RoutingService for ScopedRoutingHandle {
     }
 }
 
+#[async_trait]
 impl ScopedRouting for ScopedRoutingHandle {
+    async fn replace_scoped_key(
+        &self,
+        replacement: Replacement,
+        keep: KeepGrant,
+    ) -> Option<AccountForAnswer> {
+        self.request(|reply| Command::OtherKey(replacement, keep, reply))
+            .await
+            .ok()
+    }
+
     fn enqueue_account_for(
         &self,
         mut request: AccountForRequest,

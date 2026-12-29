@@ -4,7 +4,10 @@ use cortexkit_role_media::{
     errors::{Failure, Refusal},
     jobs::{ImageInput, JobInput, StatusAnswer},
 };
-use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use cortexkit_role_routing::{
+    account::AccountForAnswer,
+    observe::{AccountObserveRequest, ObserveKind},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -258,6 +261,20 @@ pub struct ToolJobTask {
 }
 
 impl ToolJobTask {
+    /// The scoped routing actor calls this before releasing a replaced admission.
+    /// Terminal cleanup either took the old id already or will take the new one.
+    pub fn replace_admission(&self, previous: &str, grant: &AccountForAnswer) -> bool {
+        let mut jobs = self.registry.0.lock().unwrap();
+        let Some(job) = jobs.get_mut(&self.id) else {
+            return false;
+        };
+        if job.terminal || job.admission_id.as_deref() != Some(previous) {
+            return false;
+        }
+        job.admission_id = Some(grant.admission.id.clone());
+        true
+    }
+
     pub fn job_id(&self) -> &str {
         &self.id
     }
