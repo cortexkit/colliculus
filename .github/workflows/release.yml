@@ -222,7 +222,7 @@ jobs:
       - name: Make, sign and notarize the macOS app
         if: runner.os == 'macOS'
         id: app
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: colliculus
           program: target/${{ matrix.rust_target || matrix.host }}/release/ck-colliculus
@@ -235,7 +235,7 @@ jobs:
 
       - name: Check the finished macOS ZIP
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           mode: check
           module-id: colliculus
