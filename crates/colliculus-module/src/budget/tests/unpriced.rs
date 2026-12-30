@@ -156,6 +156,11 @@ impl<S: tracing::Subscriber> Layer<S> for Lines {
 
 #[tokio::test]
 async fn an_owner_without_the_capability_is_no_outage_and_is_named_once() {
+    if !crate::logging::tests::in_fresh_process(
+        "budget::tests::unpriced::an_owner_without_the_capability_is_no_outage_and_is_named_once",
+    ) {
+        return;
+    }
     // This owner takes no unpriced question, and logs when its route is opened.
     let owner = Arc::new(Ordered {
         log: Mutex::default(),
@@ -286,6 +291,9 @@ async fn an_unpriced_minute_extends_a_hold_placed_without_an_estimate() {
 
 #[tokio::test(start_paused = true)]
 async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with_it() {
+    if !crate::logging::tests::in_fresh_process("budget::tests::unpriced::without_the_extension_capability_each_minute_gets_a_hold_that_ends_with_it") {
+        return;
+    }
     for ending in [Verdict::Refuse { limit: limit() }, pending("minute-card")] {
         let fake = Fake::new([
             hold("live-hold").into(),

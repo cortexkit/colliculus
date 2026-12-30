@@ -727,6 +727,11 @@ async fn a_refusal_naming_an_unknown_scope_still_refuses() {
 
 #[tokio::test(start_paused = true)]
 async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
+    if !crate::logging::tests::in_fresh_process(
+        "budget::tests::unavailable_owner_fails_open_with_one_warning_until_recovery",
+    ) {
+        return;
+    }
     let fake = Fake::new([
         Answer::Absent,
         Answer::Slow,
