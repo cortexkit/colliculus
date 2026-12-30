@@ -19,6 +19,7 @@ use colliculus_engines::rows::{
     },
     EngineRow,
 };
+use cortexkit_causes::Causes;
 use cortexkit_role_budget::{
     ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
     WithdrawReply, WithdrawRequest, CONTRACT, LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER,
@@ -29,6 +30,7 @@ use cortexkit_role_media::{
     errors::Refusal,
     jobs::{JobInput, SubmitRequest},
 };
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
@@ -318,7 +320,7 @@ impl Owner for SpendingTracker {
 }
 
 #[cfg(all(test, feature = "test-fakes"))]
-fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
+pub(crate) fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
     decode_reply(reply, cortexkit_role_budget::decode_verdict_reply)
 }
 
@@ -377,20 +379,32 @@ fn decode_reply<T>(
 
 fn unanswered(error: PeerError) -> Unanswered {
     match error {
-        PeerError::Refused(body) => Unanswered::Refused(
+        PeerError::Refused(body) => refused(
             body.get("code")
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .unwrap_or("refused")
                 .to_owned(),
+            body.get("detail"),
         ),
         PeerError::InvalidReply => Unanswered::Unreadable,
         PeerError::Unavailable => Unanswered::Unavailable,
     }
 }
 
+fn refused(code: String, detail: Option<&Value>) -> Unanswered {
+    Unanswered::Refused {
+        code,
+        causes: detail
+            .and_then(Causes::from_detail)
+            .map(|causes| json!(causes)),
+    }
+}
+
 fn unreadable(error: cortexkit_role_budget::ReplyDecodeError) -> Unanswered {
     match error {
-        cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => Unanswered::Refused(code),
+        cortexkit_role_budget::ReplyDecodeError::Refused { code, detail, .. } => {
+            refused(code, detail.as_ref())
+        }
         _ => Unanswered::Unreadable,
     }
 }

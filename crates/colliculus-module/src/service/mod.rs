@@ -35,6 +35,8 @@ pub use sets::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "test-fakes"))]
+pub(crate) use tests::wire::with_budget_refusal;
 
 // Every generation checks the required peers before spending.
 pub(crate) const IMAGE_TOOLS_ENABLED: bool = true;

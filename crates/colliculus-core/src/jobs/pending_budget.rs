@@ -161,9 +161,9 @@ impl<'a> PendingKey<'a> {
             "live:{}:{}:{:?}",
             self.operation, self.principal, self.digest
         ));
-        let _turn = tokio::time::timeout_at(until, turn)
-            .await
-            .map_err(|_| budget::refusal(&budget::CheckRefusal::Unavailable, clock.now_ms()))?;
+        let _turn = tokio::time::timeout_at(until, turn).await.map_err(|_| {
+            budget::refusal(&budget::CheckRefusal::Unavailable(None), clock.now_ms())
+        })?;
         let mut retained = {
             let store = store.lock().map_err(|_| storage())?;
             expire(&store, clock.now_ms())?;
@@ -193,7 +193,7 @@ impl<'a> PendingKey<'a> {
                     };
                     self.remember(&store, None, request, estimate, now)?;
                 }
-                Err(CheckRefusal::CardUnanswered | CheckRefusal::SpendingUnsettled) => {}
+                Err(CheckRefusal::CardUnanswered(_) | CheckRefusal::SpendingUnsettled) => {}
                 _ if retained.is_some() => self.forget(&store)?,
                 _ => {}
             }

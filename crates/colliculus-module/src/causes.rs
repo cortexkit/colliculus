@@ -92,13 +92,19 @@ pub(crate) fn for_refusal<'a>(refusal: &'a Refusal, mut context: Context<'a>) ->
         context.provider = context.provider.or_else(|| text("provider"));
     }
     let own = map(&refusal.code, facts, context, true)?;
-    if refusal.code == "routing_refused" {
-        // The routing peer already keeps the upstream detail on the refusal.
+    let origin_module = match refusal.code.as_str() {
+        "routing_refused" => Some("striatum"),
+        colliculus_core::budget::CHECK_UNAVAILABLE => {
+            Some(colliculus_core::usage::SPENDING_TRACKER)
+        }
+        _ => None,
+    };
+    if let Some(module) = origin_module {
         let origin = members
             .get("causes")
             .and_then(|value| Causes::from_detail(&serde_json::json!({"causes": value})));
         if let Some(origin) = origin {
-            return Some(origin.passed_on(own, "striatum"));
+            return Some(origin.passed_on(own, module));
         }
     }
     Some(own.into())

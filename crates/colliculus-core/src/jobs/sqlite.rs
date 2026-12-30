@@ -1689,7 +1689,7 @@ impl Jobs {
                     tokio::select! {
                         biased;
                         _ = caller.changed() => {
-                            let error = if retained.is_some() { budget::CheckRefusal::CardUnanswered } else { budget::CheckRefusal::Unavailable };
+                            let error = if retained.is_some() { budget::CheckRefusal::CardUnanswered(None) } else { budget::CheckRefusal::Unavailable(None) };
                             return Err(budget::refusal(&error, self.0.clock.now_ms()));
                         }
                         verdict = check => verdict,
@@ -1718,7 +1718,7 @@ impl Jobs {
                         key.remember(&store, Some(job_id), approval, estimate, now)?;
                     }
                     Err(
-                        budget::CheckRefusal::CardUnanswered
+                        budget::CheckRefusal::CardUnanswered(_)
                         | budget::CheckRefusal::SpendingUnsettled,
                     ) => {}
                     _ if retained.is_some() => key.forget(&store)?,

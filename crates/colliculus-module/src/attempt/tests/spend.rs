@@ -464,23 +464,20 @@ async fn spend_outage_transcription_goes_on_after_one_unanswered_try_without_bud
     assert!(fake.releases.lock().unwrap().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn spend_outage_priced_image_submit_still_waits() {
-    use colliculus_core::{
-        budget::SUBMIT_WAIT,
-        catalog::{Pricing, Rate},
-    };
+async fn priced_image(
+    engine: Arc<ScriptedEngine>,
+    budget: colliculus_core::budget::Budget,
+) -> (Fixture, SubmitRequest) {
+    use colliculus_core::catalog::{Pricing, Rate};
 
-    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
-    let engine = Arc::new(ScriptedEngine::new());
     let f = Fixture::with_options(
-        engine.clone(),
+        engine,
         "fixture",
         Config::default(),
         FixtureOptions {
             declared: true,
             image: true,
-            budget: fake.client(),
+            budget,
             ..Default::default()
         },
         |peer| peer.client(),
@@ -508,13 +505,109 @@ async fn spend_outage_priced_image_submit_still_waits() {
         "fixture-model".into(),
     )
     .with_decision_id("fixture-decision".into());
+    (f, request)
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_priced_image_submit_still_waits() {
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let engine = Arc::new(ScriptedEngine::new());
+    let (f, request) = priced_image(engine.clone(), fake.client()).await;
     let now = tokio::time::Instant::now();
     let error = f.services.jobs.submit("alice", request).await.unwrap_err();
     assert_eq!(error.code, "spend_check_unavailable");
-    assert_eq!(now.elapsed(), SUBMIT_WAIT);
+    assert_eq!(now.elapsed(), colliculus_core::budget::SUBMIT_WAIT);
     assert!(fake.asked().len() > 1);
     assert_eq!(fake.asked()[0]["est_cost_nanos"], 10);
     assert!(engine.engine_inputs("fixture-model").is_empty());
+}
+
+const UNANSWERED_SUBMIT: &str = concat!(
+    r#"{"code":"spend_check_unavailable","detail":{"causes":[{"code":"spending_not_checked","group":"connection","started":"no"}],"class":"transient","retry_after_ms":5000},"#,
+    r#""message":"Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment."}"#,
+);
+
+async fn submit_with_budget_refusal(
+    refuse_bind: bool,
+    then_silent: bool,
+    causes: Option<Value>,
+) -> Value {
+    let mut body = json!({
+        "code":"store_damaged", "message":"fixture store is damaged",
+        "detail":{"class":"permanent", "retryable":false, "reason":"database_damaged"}
+    });
+    if let Some(causes) = causes {
+        body["detail"]["causes"] = causes;
+    }
+    crate::service::with_budget_refusal(refuse_bind, then_silent, body, async |budget| {
+        let (f, params) = priced_image(Arc::new(ScriptedEngine::new()), budget).await;
+        let handler = crate::service::Handler::new(f.services.clone());
+        handler.recover().await.unwrap();
+        let request = json!({"method":"media.submit", "params":params});
+        error_frame(
+            handler
+                .request_as("reserved:callosum", &serde_json::to_vec(&request).unwrap())
+                .await,
+        )
+    })
+    .await
+}
+
+fn database_damage() -> Value {
+    json!({"code":"database_damaged", "group":"disk"})
+}
+
+fn expected_submit_with_causes(origins: impl IntoIterator<Item = Value>) -> Value {
+    let mut expected = serde_json::from_str::<Value>(UNANSWERED_SUBMIT).unwrap();
+    expected["detail"]["causes"]
+        .as_array_mut()
+        .unwrap()
+        .extend(origins.into_iter().map(|mut origin| {
+            origin["module"] = json!("astrocyte");
+            origin
+        }));
+    expected
+}
+
+#[tokio::test]
+async fn spend_owner_refusal_causes_from_call_reach_submit() {
+    let origin = database_damage();
+    let error = submit_with_budget_refusal(false, false, Some(json!([origin]))).await;
+    assert_eq!(error, expected_submit_with_causes([origin]));
+}
+
+#[tokio::test]
+async fn spend_owner_refusal_causes_from_bind_reach_submit() {
+    let origin = database_damage();
+    let error = submit_with_budget_refusal(true, false, Some(json!([origin]))).await;
+    assert_eq!(error, expected_submit_with_causes([origin]));
+}
+
+#[tokio::test]
+async fn spend_owner_refusal_causes_missing_keeps_submit_bytes() {
+    let error = submit_with_budget_refusal(false, false, None).await;
+    assert_eq!(error.to_string(), UNANSWERED_SUBMIT);
+}
+
+#[tokio::test]
+async fn spend_owner_refusal_causes_skip_bad_entries_and_bound_the_list() {
+    let mut origins = vec![database_damage()];
+    origins.extend(
+        (1..=cortexkit_causes::MAX_CAUSES)
+            .map(|i| json!({"code":format!("extra_{i}"), "group":"disk"})),
+    );
+    let mut wire = origins.clone();
+    wire.insert(0, json!({"code":"no_group"}));
+    wire.insert(2, json!(false));
+    let error = submit_with_budget_refusal(false, false, Some(json!(wire))).await;
+    origins.truncate(cortexkit_causes::MAX_CAUSES - 1);
+    assert_eq!(error, expected_submit_with_causes(origins));
+}
+
+#[tokio::test]
+async fn spend_owner_refusal_causes_are_not_reused_after_a_timeout() {
+    let error = submit_with_budget_refusal(false, true, Some(json!([database_damage()]))).await;
+    assert_eq!(error.to_string(), UNANSWERED_SUBMIT);
 }
 
 #[tokio::test]

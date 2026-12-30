@@ -187,14 +187,8 @@ impl Fake {
                 crate::budget::decode_media_verdict(Ok(serde_json::to_vec(&value).unwrap()))
             }
             Reply::Wire(value) => {
-                cortexkit_role_budget::decode_verdict_reply(&serde_json::to_vec(&value).unwrap())
+                crate::budget::decode_verdict(Ok(serde_json::to_vec(&value).unwrap()))
                     .map(VerdictReply::new)
-                    .map_err(|error| match error {
-                        cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => {
-                            Unanswered::Refused(code)
-                        }
-                        _ => Unanswered::Unreadable,
-                    })
             }
             Reply::Late(verdict, card) => {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -3304,7 +3298,7 @@ async fn silence_after_an_open_card_is_never_an_approval() {
         f.budget
             .check_until(stack(), Some(&owner), start + Duration::from_secs(60))
             .await,
-        Err(CheckRefusal::CardUnanswered)
+        Err(CheckRefusal::CardUnanswered(None))
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(60));
     assert_eq!(

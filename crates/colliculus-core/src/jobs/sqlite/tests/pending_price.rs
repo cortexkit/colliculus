@@ -39,7 +39,10 @@ impl OpenCard {
         let first = asked.iter().find(|(first, _)| *first == id).cloned();
         asked.push((id, estimate));
         if first.is_some_and(|(_, first)| first != estimate) {
-            return Err(budget::Unanswered::Refused("malformed".into()));
+            return Err(budget::Unanswered::Refused {
+                code: "malformed".into(),
+                causes: None,
+            });
         }
         if self.approved.load(Ordering::SeqCst) {
             return Ok(Verdict::allow_with_hold("fixture-hold", 60_000));

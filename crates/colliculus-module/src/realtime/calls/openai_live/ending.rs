@@ -611,7 +611,10 @@ mod tests {
         use colliculus_core::budget;
 
         for (error, code) in [
-            (budget::CheckRefusal::Unavailable, "spend_check_unavailable"),
+            (
+                budget::CheckRefusal::Unavailable(None),
+                "spend_check_unavailable",
+            ),
             (
                 budget::CheckRefusal::SpendingUnsettled,
                 "spending_unsettled",

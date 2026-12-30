@@ -654,7 +654,10 @@ async fn the_route_is_opened_before_the_first_verdict_and_again_after_an_outage(
                 Ok(Verdict::allow()),
                 Err(Unanswered::Unavailable),
                 Ok(Verdict::allow()),
-                Err(Unanswered::Refused("malformed".into())),
+                Err(Unanswered::Refused {
+                    code: "malformed".into(),
+                    causes: None,
+                }),
                 Ok(Verdict::allow()),
             ]
             .into(),

@@ -241,7 +241,7 @@ impl MediaTools {
                 id: task.id.clone(),
             };
             let done = match self.budget.withdraw(&approval).await {
-                Ok(_) | Err(Unanswered::Refused(_) | Unanswered::OtherOwner) => true,
+                Ok(_) | Err(Unanswered::Refused { .. } | Unanswered::OtherOwner) => true,
                 // By then the card has expired by itself.
                 Err(_) => now >= deadline(task),
             };
