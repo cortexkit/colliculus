@@ -60,5 +60,9 @@ jobs:
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # Shorter than the job's limit: GitHub keeps the log of a step that ends by its
+      # own limit, but lost it when the whole job was stopped, and with it the name of
+      # the test that hung.
       - run: cargo test --locked --all-features
+        timeout-minutes: 40
       - run: scripts/check-cortexkit-layout.sh
