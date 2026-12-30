@@ -138,7 +138,11 @@ impl Code {
 
     pub(super) fn field(field: &str) -> ErrorBody {
         let code = Self::InvalidParams;
-        ErrorBody::new(code.as_str(), code.message())
+        // A Fonso's program shows the message alone, so it has to name the parameter.
+        let message = format!(
+            "Check the parameter `{field}`: it's missing, or its value doesn't fit here. The action `models` lists what each model takes."
+        );
+        ErrorBody::new(code.as_str(), message)
             .with_detail(json!({"retryable": code.retryable(), "field": field}))
     }
 }

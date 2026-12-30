@@ -2065,6 +2065,10 @@ mod tests {
                 Code::ModelWithdrawn,
             ),
             (
+                failure("vendor_refused", Some(("provider_code", "unauthorized"))),
+                Code::KeyRefused,
+            ),
+            (
                 failure("module_restarted", Some(("reason", "not_started"))),
                 Code::NotStarted,
             ),

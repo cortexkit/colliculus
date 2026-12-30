@@ -330,7 +330,8 @@ async fn prediction_http_errors_are_classified_without_returning_vendor_detail()
         assert_eq!(outcome, expected);
         assert_eq!(retry_after_ms, retry);
         assert!(!message.contains("a fern"));
-        assert!(provider_code.is_none());
+        let told = (status == 401 && expected == Outcome::Refused).then_some("unauthorized");
+        assert_eq!(provider_code.as_deref(), told);
         assert!(report.measurements.is_none());
     }
 }

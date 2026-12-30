@@ -89,6 +89,13 @@ pub(crate) fn holds_key(text: &str, key: &[u8]) -> bool {
 
 pub(crate) const TRANSCRIPTION_FAILURE: &str = "transcription provider did not return usable text";
 
+/// The provider code of a 401 that isn't enough for the vault to give up the key,
+/// because the provider also answers so for other reasons. The media tool still tells
+/// a Fonso to look at the key first.
+pub fn unauthorized(status: u16, outcome: Outcome) -> Option<String> {
+    (status == 401 && outcome == Outcome::Refused).then(|| "unauthorized".to_owned())
+}
+
 pub(crate) fn failure(
     outcome: Outcome,
     code: Option<String>,

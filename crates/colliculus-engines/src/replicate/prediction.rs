@@ -85,7 +85,8 @@ impl Replicate {
                 402 => Outcome::Billing,
                 _ => Outcome::Refused,
             };
-            let failure = common::failure(outcome, None, http::retry_after_ms(&headers), FAILURE);
+            let code = common::unauthorized(status.as_u16(), outcome);
+            let failure = common::failure(outcome, code, http::retry_after_ms(&headers), FAILURE);
             return Err(Miss::from_status(status, &headers, failure));
         }
         let bytes = bounded_bytes(response, TEXT_BYTES)

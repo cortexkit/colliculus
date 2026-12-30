@@ -212,6 +212,9 @@ pub(super) fn failed(failure: &Failure) -> Child {
         ("vendor_refused", _) if detail("provider_code") == Some("model_not_found") => {
             Code::ModelWithdrawn
         }
+        ("vendor_refused", _) if detail("provider_code") == Some("unauthorized") => {
+            Code::KeyRefused
+        }
         ("engine_unavailable", Some("decommissioned")) => Code::ModelWithdrawn,
         ("credential_missing" | "credential_scope_mismatch", _) => Code::KeyRefused,
         ("credential_unavailable", _) if failure.class == RefusalClass::Permanent => {

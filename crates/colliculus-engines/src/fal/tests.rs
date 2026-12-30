@@ -421,7 +421,7 @@ async fn maps_documented_queue_errors_using_the_vault_rule() {
         let Err(EngineFailure::Classified {
             outcome,
             message,
-            provider_code: None,
+            provider_code,
             retry_after_ms,
         }) = report.outcome
         else {
@@ -429,6 +429,9 @@ async fn maps_documented_queue_errors_using_the_vault_rule() {
         };
         assert_eq!(message, "fal did not return a usable reply");
         assert_eq!(outcome, expected);
+        let told =
+            (status == 401 && expected == ClassifiedOutcome::Refused).then_some("unauthorized");
+        assert_eq!(provider_code.as_deref(), told);
         assert_eq!(retry_after_ms, retry);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
