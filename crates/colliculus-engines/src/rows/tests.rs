@@ -888,7 +888,7 @@ async fn an_adapter_sees_media_types_as_its_row_spells_them() {
 /// Every attempt asks this before it sends anything, also for an image or a video.
 #[tokio::test]
 async fn every_row_can_say_how_long_a_job_without_a_recording_plays() {
-    let mut request = crate::openai::tests::request("https://example.com", "fixture", &[]);
+    let mut request = crate::openai::tests::request("https://example.com", "gpt-transcribe", &[]);
     request.decoded_duration_ms = 0;
     for row in compiled_rows().unwrap() {
         let measured = row

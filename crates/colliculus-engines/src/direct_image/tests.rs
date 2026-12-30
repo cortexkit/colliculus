@@ -112,9 +112,15 @@ pub(crate) fn assert_failure(report: EngineReport, expected: Outcome, retry: Opt
     else {
         panic!("expected a classified outcome")
     };
+    // The one code that an image provider's failure can carry stands for a 401.
+    if let Some(code) = provider_code {
+        assert_eq!(
+            (code.as_str(), &outcome),
+            ("unauthorized", &Outcome::Refused)
+        );
+    }
     assert_eq!(outcome, expected);
     assert_eq!(message, "image provider did not return usable output");
-    assert_eq!(provider_code, None);
     assert_eq!(retry_after_ms, retry);
     assert!(report.measurements.is_none());
 }

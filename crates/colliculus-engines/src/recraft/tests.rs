@@ -161,8 +161,10 @@ async fn maps_documented_errors_without_keeping_vendor_text() {
     ] {
         reply(&server, "POST", SUBMIT, response).await;
         let report = adapter(&server).run(attempt(input(), rule)).await.unwrap();
-        assert!(matches!(report.outcome, Err(EngineFailure::Classified { outcome, retry_after_ms, message, provider_code: None })
-            if outcome == expected && retry_after_ms == retry && message == "image provider did not return a usable reply"), "status {status}");
+        let told = (status == 401 && expected == Outcome::Refused).then_some("unauthorized");
+        assert!(matches!(report.outcome, Err(EngineFailure::Classified { outcome, retry_after_ms, message, provider_code })
+            if outcome == expected && retry_after_ms == retry && provider_code.as_deref() == told
+                && message == "image provider did not return a usable reply"), "status {status}");
         assert!(report.measurements.is_none());
         server.reset().await;
     }
