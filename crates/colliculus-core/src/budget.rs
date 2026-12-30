@@ -1,5 +1,8 @@
 //! Spend-limit requests and hold lifecycles shared by batch and live media.
 
+mod allowance;
+
+use allowance::{Allowance, Question};
 use async_trait::async_trait;
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_budget::{
@@ -349,6 +352,8 @@ struct StoredLimits {
     position: u64,
     words: Vec<(Kind, LastLimits)>,
     catalog: Option<CatalogAnswer>,
+    #[serde(default)]
+    outage_allowance: Allowance,
 }
 
 #[derive(Default)]
@@ -399,12 +404,39 @@ impl LimitsFile {
         answer: &LimitVerdict<T>,
         verdict: &Verdict,
     ) {
+        if self.observe_word(kind, asked_at, answer, verdict) {
+            self.write();
+        }
+    }
+
+    fn observe_stack(&mut self, asked_at: u64, answer: &LimitVerdict<Verdict>) {
+        let word_changed = self.observe_word(Kind::Media, asked_at, answer, &answer.reply);
+        if self.state.outage_allowance.observe(&answer.reply) || word_changed {
+            self.write();
+        }
+    }
+
+    fn grant(&mut self, question: Question<'_>) -> bool {
+        let grant = self.state.outage_allowance.grant(question);
+        if grant.changed {
+            self.write();
+        }
+        grant.permitted
+    }
+
+    fn observe_word<T>(
+        &mut self,
+        kind: Kind,
+        asked_at: u64,
+        answer: &LimitVerdict<T>,
+        verdict: &Verdict,
+    ) -> bool {
         // A wait itself proves that a limit or rule could apply, even if the
         // owner doesn't also advertise the capability for reporting limits.
         let word = match &answer.word {
             Some(word) => word.clone(),
             None if matches!(verdict, Verdict::Wait { .. }) => None,
-            None => return,
+            None => return false,
         };
         let answered_at = self.tick();
         let words = &mut self.state.words;
@@ -425,9 +457,7 @@ impl LimitsFile {
         if catalog_changed {
             self.state.catalog = Some(CatalogAnswer::LimitsKnown);
         }
-        if catalog_changed || last.word() != previous.as_ref() {
-            self.write();
-        }
+        catalog_changed || last.word() != previous.as_ref()
     }
 
     fn catalog(&mut self, status: Option<CatalogStatus>) -> OwnerCatalog {
@@ -457,8 +487,7 @@ impl LimitsFile {
         let Some(path) = &self.path else { return };
         let result = self.replace(path);
         if result.is_err() {
-            // Don't leave a contrary word for the next process to trust. Losing the
-            // file entirely is safe: a new process will wait when it has no word.
+            // Don't let the next process skip checks on the strength of stale limits.
             let removed = fs::remove_file(path).or_else(|error| {
                 if error.kind() == io::ErrorKind::NotFound {
                     Ok(())
@@ -501,6 +530,7 @@ impl Client {
             credential_id,
             decision_id,
             hold,
+            outage_eligible: _,
         } = check;
         if let Some(estimate) = estimate {
             let mut request = VerdictRequest::new(request_id, Kind::Media, estimate);
@@ -608,6 +638,7 @@ pub enum Approval {
 
 enum CheckOutcome {
     Approved(Approval),
+    OutageGrant,
     Wait(Duration),
     OtherOwner,
 }
@@ -768,8 +799,15 @@ impl Budget {
                     {
                         let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
                     }
-                    self.check_once(&check, card_open, false, unsettled, expected_owner)
-                        .await
+                    self.check_once(
+                        &check,
+                        card_open,
+                        false,
+                        unsettled,
+                        expected_owner,
+                        check.outage_question(),
+                    )
+                    .await
                 };
                 first = false;
                 let verdict = tokio::time::timeout_at(retry_until, ask).await;
@@ -788,6 +826,7 @@ impl Budget {
                         retry_unsettled(&mut catalog_changes, pause, end).await;
                     }
                     Ok(CheckOutcome::Approved(approval)) => return Ok(approval),
+                    Ok(CheckOutcome::OutageGrant) => return Ok(Approval::Unavailable),
                     Ok(CheckOutcome::OtherOwner) => return Err(CheckRefusal::OtherOwner),
                     Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
                         client.retry(&mut catalog, &mut retries).await;
@@ -816,6 +855,7 @@ impl Budget {
         allow_unpriced_fallback: bool,
         unsettled: bool,
         expected_owner: Option<&str>,
+        outage_question: Option<Question<'_>>,
     ) -> Result<CheckOutcome, CheckRefusal> {
         let Some(client) = &self.client else {
             return Ok(CheckOutcome::Approved(Approval::Unavailable));
@@ -852,7 +892,7 @@ impl Budget {
                 if card_open && no_enabled_owner {
                     return Ok(CheckOutcome::Approved(Approval::Unavailable));
                 }
-                let limits = client.limits.lock().unwrap();
+                let mut limits = client.limits.lock().unwrap();
                 let should_wait = !matches!(
                     spend_check_action(
                         OwnerCheck::NoReadableVerdict,
@@ -861,6 +901,13 @@ impl Budget {
                     ),
                     SpendCheckAction::GoOn
                 );
+                if should_wait
+                    && !card_open
+                    && !unsettled
+                    && outage_question.is_some_and(|question| limits.grant(question))
+                {
+                    return Ok(CheckOutcome::OutageGrant);
+                }
                 if card_open || should_wait {
                     client.waiting(&unanswered);
                     return Err(if card_open {
@@ -888,7 +935,7 @@ impl Budget {
             .limits
             .lock()
             .unwrap()
-            .observe(Kind::Media, asked_at, &answer, &answer.reply);
+            .observe_stack(asked_at, &answer);
         client.recovered();
         if let Some(pause) = unsettled_pause(OwnerCheck::Readable(&answer.reply)) {
             return Ok(CheckOutcome::Wait(pause));
@@ -1156,6 +1203,7 @@ impl Attribution {
             credential_id: None,
             decision_id: decision,
             hold: None,
+            outage_eligible: false,
         }
     }
 }
@@ -1176,9 +1224,25 @@ pub struct SpendCheck {
     decision_id: Option<String>,
     #[serde(rename = "hold_id")]
     hold: Option<Hold>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outage_eligible: bool,
 }
 
 impl SpendCheck {
+    /// Makes this question eligible for the small allowance when the owner is away.
+    pub fn with_outage_allowance(mut self, eligible: bool) -> Self {
+        self.outage_eligible = eligible;
+        self
+    }
+
+    fn outage_question(&self) -> Option<Question<'_>> {
+        self.outage_eligible.then_some(Question {
+            request_id: &self.request_id,
+            minute: None,
+            estimate: self.estimate,
+        })
+    }
+
     /// Names the key that will pay, if that is certain already.
     pub fn with_key(mut self, credential_id: Option<String>) -> Self {
         self.credential_id = credential_id;
@@ -1346,6 +1410,7 @@ pub struct LiveHold {
     start_until: Instant,
     last_start_answer: Option<Instant>,
     last_answered_ms: u64,
+    outage_granted_until_ms: u64,
     waiting_for_answer: bool,
     outage_retries: u32,
     unsettled_until_ms: Option<u64>,
@@ -1395,6 +1460,7 @@ impl LiveHold {
             start_until: until,
             last_start_answer: approved.then(Instant::now),
             last_answered_ms: 0,
+            outage_granted_until_ms: 0,
             waiting_for_answer: false,
             outage_retries: 0,
             unsettled_until_ms: None,
@@ -1497,7 +1563,8 @@ impl LiveHold {
         }
         let grace_until = self
             .last_answered_ms
-            .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64);
+            .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64)
+            .max(self.outage_granted_until_ms);
         if self.waiting_for_answer && now_ms >= grace_until {
             return Err(CheckRefusal::Unavailable);
         }
@@ -1526,9 +1593,23 @@ impl LiveHold {
             _ => None,
         };
         let expected_owner = base_hold.map(|hold| hold.owner.as_str()).or(approval_owner);
+        // Without a hold the wire question still has its original id and terms.
+        // The allowance counts each new minute, not each wire question.
+        let outage_question = self.request.outage_question().map(|question| Question {
+            minute: Some(self.minute),
+            estimate: self.minute_estimate,
+            ..question
+        });
         let ask = async {
             let verdict = budget
-                .check_once(&request, false, true, needs_verdict, expected_owner)
+                .check_once(
+                    &request,
+                    false,
+                    true,
+                    needs_verdict,
+                    expected_owner,
+                    outage_question,
+                )
                 .await;
             if request.hold.is_some()
                 && matches!(verdict, Ok(CheckOutcome::Approved(Approval::Unsupported)))
@@ -1537,7 +1618,14 @@ impl LiveHold {
                 // asked for a separate hold for this unpriced minute.
                 request.hold = None;
                 budget
-                    .check_once(&request, false, false, needs_verdict, expected_owner)
+                    .check_once(
+                        &request,
+                        false,
+                        false,
+                        needs_verdict,
+                        expected_owner,
+                        outage_question,
+                    )
                     .await
             } else {
                 verdict
@@ -1610,7 +1698,7 @@ impl LiveHold {
                     .min(end);
                 self.renewal = Some(request);
             }
-            Ok(CheckOutcome::Approved(approval)) => {
+            Ok(outcome @ (CheckOutcome::Approved(_) | CheckOutcome::OutageGrant)) => {
                 self.waiting_for_answer = false;
                 self.outage_retries = 0;
                 self.unsettled_until_ms = None;
@@ -1619,6 +1707,10 @@ impl LiveHold {
                     .max(answered_at)
                     .saturating_add(MINUTE_MS);
                 self.next_at_ms = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
+                let CheckOutcome::Approved(approval) = outcome else {
+                    self.outage_granted_until_ms = self.allowed_until_ms;
+                    return Ok(None);
+                };
                 // Also where nobody had to be asked. Otherwise a Tracker that is
                 // installed during a long call would end it with its first silence.
                 self.last_answered_ms = answered_at;
@@ -1754,13 +1846,13 @@ mod tests {
             _: VerdictRequest,
             _: Option<&Hold>,
         ) -> Result<LimitVerdict<Verdict>, Unanswered> {
-            if self.0.load(Ordering::SeqCst) == 1 {
-                Ok(LimitVerdict {
+            match self.0.load(Ordering::SeqCst) {
+                1 => Ok(LimitVerdict {
                     word: Some(Some(Limits::Set)),
                     ..LimitVerdict::legacy(Verdict::allow())
-                })
-            } else {
-                Err(Unanswered::Unavailable)
+                }),
+                3 => Ok(LimitVerdict::legacy(Verdict::wait(250))),
+                _ => Err(Unanswered::Unavailable),
             }
         }
 
@@ -1829,6 +1921,142 @@ mod tests {
                 .unwrap(),
             Approval::Allowed(None)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allowance_count_and_stack_wait_block_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let owner = Arc::new(StartingOwner(1.into()));
+        let client = || Budget::new(owner.clone()).with_limits_file(&path);
+        let question = |id: &str, price| {
+            Attribution::default()
+                .request(id.into(), Some(price), None)
+                .with_outage_allowance(true)
+        };
+        let budget = client();
+        budget.check(question("learn-set", 1)).await.unwrap();
+        owner.0.store(2, Ordering::SeqCst);
+        assert_eq!(
+            budget
+                .check(question("before-restart", 350_000_000))
+                .await
+                .unwrap(),
+            Approval::Unavailable
+        );
+        drop(budget);
+
+        let budget = client();
+        let now = Instant::now();
+        assert!(matches!(
+            budget
+                .check_until(
+                    question("over-remaining", 150_000_001),
+                    None,
+                    now + Duration::from_secs(2)
+                )
+                .await,
+            Err(CheckRefusal::Unavailable)
+        ));
+        assert_eq!(now.elapsed(), Duration::from_secs(2));
+        assert_eq!(
+            budget.check(question("fits", 150_000_000)).await.unwrap(),
+            Approval::Unavailable
+        );
+
+        owner.0.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            budget
+                .check_until(
+                    question("unsettled", 1),
+                    None,
+                    Instant::now() + Duration::from_millis(250)
+                )
+                .await,
+            Err(CheckRefusal::SpendingUnsettled)
+        ));
+        drop(budget);
+        owner.0.store(2, Ordering::SeqCst);
+        let budget = client();
+        // Even a free question cannot use the allowance when blocked.
+        assert!(matches!(
+            budget
+                .check_until(
+                    question("zero", 0),
+                    None,
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .await,
+            Err(CheckRefusal::Unavailable)
+        ));
+        owner.0.store(1, Ordering::SeqCst);
+        budget.check(question("clear", 1)).await.unwrap();
+        owner.0.store(2, Ordering::SeqCst);
+        assert_eq!(
+            budget
+                .check(question("new-outage", 500_000_000))
+                .await
+                .unwrap(),
+            Approval::Unavailable
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allowance_live_renewal_uses_current_price_even_when_the_wire_price_cannot_change() {
+        let owner = Arc::new(StartingOwner(1.into()));
+        let budget = Budget::new(owner.clone());
+        let check = |id: &str, price| {
+            Attribution::default()
+                .request(id.into(), Some(price), None)
+                .with_outage_allowance(true)
+        };
+        budget.check(check("learn-limits", 1)).await.unwrap();
+        owner.0.store(2, Ordering::SeqCst);
+        let mut live = LiveHold::start(&budget, check("live", 400_000_000), None)
+            .await
+            .unwrap()
+            .with_minute_estimate(Some(100_000_000));
+        live.admitted(0);
+        live.extend(30_000).await.unwrap();
+        assert_eq!(live.next_at_ms(), 90_000);
+        live.extend(90_000).await.unwrap();
+        assert_eq!(live.next_at_ms(), 91_000);
+    }
+
+    #[test]
+    fn allowance_limits_file_is_readable_in_both_versions() {
+        #[derive(Deserialize)]
+        struct PreviousLimits {
+            position: u64,
+            words: Vec<(Kind, LastLimits)>,
+            catalog: Option<CatalogAnswer>,
+        }
+
+        let old = r#"{"position":7,"words":[],"catalog":null}"#;
+        let mut state: StoredLimits = serde_json::from_str(old).unwrap();
+        assert_eq!(state.position, 7);
+        assert!(
+            state
+                .outage_allowance
+                .grant(Question {
+                    request_id: "old-file",
+                    minute: None,
+                    estimate: Some(500_000_000),
+                })
+                .permitted
+        );
+        let mut file = LimitsFile {
+            state,
+            ..LimitsFile::default()
+        };
+        let asked = file.tick();
+        answer(&mut file, asked, Limits::Set);
+        let old_reader: PreviousLimits =
+            serde_json::from_value(serde_json::to_value(&file.state).unwrap()).unwrap();
+        assert_eq!(old_reader.position, 9);
+        assert_eq!(old_reader.words[0].0, Kind::Media);
+        assert_eq!(old_reader.words[0].1.word(), Some(&Limits::Set));
+        assert_eq!(old_reader.catalog, Some(CatalogAnswer::LimitsKnown));
     }
 
     fn answer(file: &mut LimitsFile, asked: u64, limits: Limits) {

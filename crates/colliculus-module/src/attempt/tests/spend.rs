@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     budget::tests::{
-        assert_unpriced, astro_sample, audio_pricing, contract_sample, error_frame, forget_price,
-        key_limit, limit, limits_none, sample, unsynced, Answer, Fake,
+        assert_unpriced, astro_sample, audio_pricing, contract_sample, error_frame,
+        fill_outage_allowance, forget_price, key_limit, limit, limits_none, limits_set, sample,
+        unsynced, Answer, Fake,
     },
     peers::fake::VaultListReply,
     vault::InventorySnapshot,
@@ -84,6 +85,10 @@ pub(super) async fn two_keys(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>) -> F
 
 /// Makes the fixture's second of audio cost something.
 fn price_audio(f: &Fixture) {
+    price_job(f, audio_pricing());
+}
+
+fn price_job(f: &Fixture, pricing: colliculus_core::catalog::Pricing) {
     use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
     let store = f.store.lock().unwrap();
     let catalog = catalog::record(&store, "fixture", "fixture-model")
@@ -92,7 +97,7 @@ fn price_audio(f: &Fixture) {
     let CatalogValue::Entry(mut entry) = catalog.value else {
         panic!("expected a priced entry");
     };
-    entry.pricing = audio_pricing();
+    entry.pricing = pricing;
     let answer = CatalogAnswer {
         trust_id: None,
         resolved_at_ms: Some(catalog.resolved_at_ms),
@@ -114,7 +119,9 @@ pub(super) fn transcribing() -> Arc<ScriptedEngine> {
 async fn spend_outage_leaving_during_submit_wait_takes_no_job_hold_or_admission() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let engine = transcribing();
-    let f = fixture(engine.clone(), &fake, false).await;
+    let budget = fake.client();
+    fill_outage_allowance(&budget).await;
+    let f = fixture_with_budget(engine.clone(), budget, false).await;
     price_audio(&f);
     let handler = crate::service::Handler::new(f.services.clone());
     let (disconnect, gone) = tokio::sync::oneshot::channel();
@@ -127,14 +134,14 @@ async fn spend_outage_leaving_during_submit_wait_takes_no_job_hold_or_admission(
 
     tokio::select! {
         result = &mut submit => panic!("expected a spending wait, got {result:?}"),
-        _ = fake.wait_for_calls(1) => {},
+        _ = fake.wait_for_calls(2) => {},
     }
     fake.reply(Verdict::allow_with_hold("must-not-be-taken", 500_000));
     disconnect.send(()).unwrap();
     let now = tokio::time::Instant::now();
     assert_eq!(submit.await.unwrap_err().code, "spend_check_unavailable");
     assert_eq!(now.elapsed(), std::time::Duration::ZERO);
-    assert_eq!(fake.asked().len(), 1);
+    assert_eq!(fake.asked().len(), 2);
     assert!(fake.releases.lock().unwrap().is_empty());
     assert!(!f
         .peer
@@ -313,18 +320,20 @@ async fn spend_unsettled_key_timeout_does_not_send_and_gives_back_the_original_h
 async fn spend_outage_job_checks_before_admission_and_repeats_the_same_question() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let engine = transcribing();
-    let f = fixture(engine.clone(), &fake, false).await;
+    let budget = fake.client();
+    fill_outage_allowance(&budget).await;
+    let f = fixture_with_budget(engine.clone(), budget, false).await;
     price_audio(&f);
     let started = tokio::time::Instant::now();
     let jobs = f.services.jobs.clone();
     let first = tokio::spawn(async move { jobs.submit("alice", request()).await });
-    fake.wait_for_calls(1).await;
+    fake.wait_for_calls(2).await;
     let jobs = f.services.jobs.clone();
     let duplicate = tokio::spawn(async move { jobs.submit("alice", request()).await });
     tokio::task::yield_now().await;
     assert!(!first.is_finished());
     assert!(!duplicate.is_finished());
-    assert_eq!(fake.asked().len(), 1);
+    assert_eq!(fake.asked().len(), 2);
     assert!(f.key_calls().is_empty());
     assert!(engine.engine_inputs("fixture-model").is_empty());
     assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
@@ -336,8 +345,8 @@ async fn spend_outage_job_checks_before_admission_and_repeats_the_same_question(
     f.settle().await;
     assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
     let questions = fake.asked();
-    assert_eq!(questions.len(), 2);
-    assert_eq!(questions[0], questions[1]);
+    assert_eq!(questions.len(), 3);
+    assert_eq!(questions[1], questions[2]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -351,14 +360,29 @@ async fn spend_outage_job_timeout_at_submission_or_key_check_does_not_send_or_bi
         .with_limits()
         .stays_away();
         let engine = transcribing();
-        let f = fixture(engine.clone(), &fake, false).await;
+        let budget = fake.client();
+        if !selected_key_check {
+            fill_outage_allowance(&budget).await;
+        }
+        let f = fixture_with_budget(engine.clone(), budget.clone(), false).await;
         price_audio(&f);
         if selected_key_check {
             add_second_key(&f).await;
         }
         let started = tokio::time::Instant::now();
         if selected_key_check {
+            f.services
+                .jobs
+                .set_model_available("fixture-model", false)
+                .await
+                .unwrap();
             let id = f.submit().await;
+            fill_outage_allowance(&budget).await;
+            f.services
+                .jobs
+                .set_model_available("fixture-model", true)
+                .await
+                .unwrap();
             let failure = tokio::time::timeout(std::time::Duration::from_secs(61), async {
                 loop {
                     f.settle().await;
@@ -410,6 +434,87 @@ async fn spend_outage_no_limits_goes_on_at_once_for_a_job() {
     f.services.jobs.submit("alice", again).await.unwrap();
     assert_eq!(now.elapsed(), std::time::Duration::ZERO);
     assert_eq!(fake.asked().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_transcription_goes_on_after_one_unanswered_try_without_budget_id() {
+    use colliculus_core::budget::{Attribution, BOUND};
+
+    let fake = Fake::new([limits_set(), Answer::Slow])
+        .with_limits()
+        .stays_away();
+    let budget = fake.client();
+    budget
+        .check(Attribution::default().request("remember-set".into(), Some(1), None))
+        .await
+        .unwrap();
+    let engine = transcribing();
+    let f = fixture_with_budget(engine.clone(), budget, false).await;
+    price_audio(&f);
+    let now = tokio::time::Instant::now();
+    f.submit().await;
+    assert_eq!(now.elapsed(), BOUND);
+    f.settle().await;
+    assert_eq!(fake.asked().len(), 2);
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    let usage = f.entries().await;
+    let record = &usage["entries"][0]["record"];
+    assert_eq!(record["status"], "done");
+    assert!(record.get("budget_request_id").is_none());
+    assert!(fake.releases.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_priced_image_submit_still_waits() {
+    use colliculus_core::{
+        budget::SUBMIT_WAIT,
+        catalog::{Pricing, Rate},
+    };
+
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let engine = Arc::new(ScriptedEngine::new());
+    let f = Fixture::with_options(
+        engine.clone(),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            image: true,
+            budget: fake.client(),
+            ..Default::default()
+        },
+        |peer| peer.client(),
+    )
+    .await;
+    price_job(
+        &f,
+        Pricing {
+            usd: [(
+                "rate.output_image.per_image".into(),
+                Rate {
+                    units: 10,
+                    exponent: 9,
+                    per: 1,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+    );
+    let request = SubmitRequest::new(
+        "image-request".into(),
+        Kind::Image,
+        JobInput::Image(ImageInput::new("a shape".into()).with_size("small".into())),
+        "fixture-model".into(),
+    )
+    .with_decision_id("fixture-decision".into());
+    let now = tokio::time::Instant::now();
+    let error = f.services.jobs.submit("alice", request).await.unwrap_err();
+    assert_eq!(error.code, "spend_check_unavailable");
+    assert_eq!(now.elapsed(), SUBMIT_WAIT);
+    assert!(fake.asked().len() > 1);
+    assert_eq!(fake.asked()[0]["est_cost_nanos"], 10);
+    assert!(engine.engine_inputs("fixture-model").is_empty());
 }
 
 #[tokio::test]
@@ -682,12 +787,28 @@ async fn spend_unsettled_sample_voice_message_is_refused_before_any_job_or_admis
 
 #[tokio::test(start_paused = true)]
 async fn spend_limit_sample_voice_message_is_refused_if_its_limits_cannot_be_checked() {
-    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    use colliculus_core::budget::{Attribution, CheckRefusal};
+
+    let fake = Fake::new([Answer::Absent, refused().into()])
+        .with_limits()
+        .stays_away();
+    let budget = fake.client();
+    fill_outage_allowance(&budget).await;
+    // The sample's audio is shorter than a millisecond and estimates to zero.
+    // A previous refusal keeps even that request from using the allowance.
+    assert!(matches!(
+        budget
+            .check(Attribution::default().request("at-limit".into(), Some(1), None))
+            .await,
+        Err(CheckRefusal::Limit(_))
+    ));
+    let f = fixture_with_budget(Arc::new(ScriptedEngine::new()), budget, false).await;
+    price_audio(&f);
     let Fixture {
         services,
         directory: _directory,
         ..
-    } = fixture(Arc::new(ScriptedEngine::new()), &fake, false).await;
+    } = f;
     let handler = crate::service::Handler::new(services);
     handler.recover().await.unwrap();
     let request = voice_message();

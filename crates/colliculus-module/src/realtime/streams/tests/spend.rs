@@ -1,7 +1,7 @@
 use super::*;
 use crate::budget::tests::{
-    assert_unpriced, astro_sample, forget_price, key_limit, limit, limits_none, sample, unsynced,
-    Answer, Fake,
+    assert_unpriced, astro_sample, fill_outage_allowance, forget_price, key_limit, limit,
+    limits_none, limits_set, sample, unsynced, Answer, Fake,
 };
 use cortexkit_role_budget::Verdict;
 
@@ -213,12 +213,14 @@ async fn budget_owner_swap_dictation_paying_key_opens_no_session() {
 async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let clock = Arc::new(TestClock(AtomicU64::new(1000)));
-    let f = Fixture::with_budget(clock, fake.client());
+    let budget = fake.client();
+    fill_outage_allowance(&budget).await;
+    let f = Fixture::with_budget(clock, budget);
     let mut first = f
         .streams
         .open("direct", f.request(), &f.lane, Attribution::default())
         .unwrap();
-    fake.wait_for_calls(1).await;
+    fake.wait_for_calls(2).await;
     let mut request = f.request();
     request.stream_id = "overlapping-dictation".into();
     let mut call = f
@@ -228,7 +230,7 @@ async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(fake.asked().len(), 1);
+    assert_eq!(fake.asked().len(), 2);
     fake.reply(Verdict::Pending {
         limit: limit(),
         card_id: "one-card".into(),
@@ -237,10 +239,10 @@ async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
     assert!((&mut first.answer).await.unwrap().is_err());
     assert!((&mut call.answer).await.unwrap().is_err());
     let asked = fake.asked();
-    assert_eq!(asked.len(), 3);
-    assert!(asked
+    assert_eq!(asked.len(), 4);
+    assert!(asked[1..]
         .iter()
-        .all(|request| request["request_id"] == asked[0]["request_id"]));
+        .all(|request| request["request_id"] == asked[1]["request_id"]));
     f.streams.shutdown().await;
 }
 
@@ -248,13 +250,14 @@ async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
 async fn spend_outage_dictation_keeps_ten_seconds_of_audio_during_its_spending_check() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let budget = fake.client();
+    fill_outage_allowance(&budget).await;
     let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), budget.clone());
     let start = tokio::time::Instant::now();
     let mut call = f
         .streams
         .open("direct", f.request(), &f.lane, Attribution::default())
         .unwrap();
-    fake.wait_for_calls(1).await;
+    fake.wait_for_calls(2).await;
 
     // Fifty 200 ms frames of mono 16-bit PCM at 24 kHz, all acknowledged
     // before Spending Tracker answers. Each frame has different sample bytes.
@@ -321,6 +324,49 @@ async fn spend_outage_dictation_goes_on_when_the_owner_said_no_limits() {
         (&mut call.answer).await.unwrap().unwrap(),
         StreamAnswer::Success(_)
     ));
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_dictation_uses_allowance_after_one_unanswered_try() {
+    let fake = Fake::new([limits_set(), Answer::Slow])
+        .with_limits()
+        .stays_away();
+    let budget = fake.client();
+    budget
+        .check(Attribution::default().request("remember-set".into(), Some(1), None))
+        .await
+        .unwrap();
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), budget);
+    let now = tokio::time::Instant::now();
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), &mut call.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(now.elapsed(), colliculus_core::budget::BOUND);
+    assert_eq!(fake.asked().len(), 2);
+    f.usage();
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    let record = f
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap()
+        .usage;
+    assert!(record.budget_request_id.is_none());
+    assert_eq!(record.measurements[0].quantity, "1.25");
+    assert!(fake.releases.lock().unwrap().is_empty());
     f.streams.shutdown().await;
 }
 
@@ -448,15 +494,17 @@ async fn spend_outage_dictation_ends_at_five_minutes_with_its_usage_and_one_hold
         .with_limits()
         .stays_away();
     let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
-    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let budget = fake.client();
+    let f = Fixture::with_budget(clock.clone(), budget.clone());
     let mut call = f.open().await;
+    fill_outage_allowance(&budget).await;
     f.usage();
     f.final_text();
     assert!(matches!(
         call.events.recv().await.unwrap(),
         StreamEvent::Final { .. }
     ));
-    for (count, minute) in [(2, 1), (3, 2), (4, 3), (5, 4)] {
+    for (count, minute) in [(3, 1), (4, 2), (5, 3), (6, 4)] {
         clock.0.store(1_000 + minute * 60_000, Ordering::SeqCst);
         fake.wait_for_calls(count).await;
         assert!(fake.releases.lock().unwrap().is_empty());

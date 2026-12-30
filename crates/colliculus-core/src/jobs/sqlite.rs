@@ -1682,6 +1682,7 @@ impl Jobs {
                     };
                 let asked = attribution
                     .request(request_id.clone(), estimate, request.decision_id.clone())
+                    .with_outage_allowance(tool.is_none() && request.kind == Kind::Transcribe)
                     .with_key(budget.only_key(&engine.provider, &binding.account_provider));
                 let check = budget.check_until(asked.clone(), approval_owner, until);
                 let verdict = if let Some(caller) = &mut caller {

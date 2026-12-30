@@ -11,8 +11,237 @@ pub(crate) fn none() -> Answer {
     Answer::Raw(json!({"result": {"decision":"allow","limits":"none"}}))
 }
 
-fn set() -> Answer {
+pub(crate) fn set() -> Answer {
     Answer::Raw(json!({"result": {"decision":"allow","limits":"set"}}))
+}
+
+pub(crate) async fn fill_outage_allowance(budget: &Budget) {
+    assert_eq!(
+        budget
+            .check(eligible("fill-allowance", Some(500_000_000)))
+            .await
+            .unwrap(),
+        Approval::Unavailable
+    );
+}
+
+fn eligible(id: &str, price: Option<u64>) -> SpendCheck {
+    Attribution::default()
+        .request(id.into(), price, None)
+        .with_outage_allowance(true)
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_allowance_grants_after_one_try_then_exhaustion_and_unknown_price_wait() {
+    let fake = Fake::new([set(), Answer::Slow])
+        .taking_unpriced()
+        .with_limits()
+        .stays_away();
+    let budget = fake.client();
+    budget.check(priced("remember-set")).await.unwrap();
+    let id = "same-job";
+    let now = Instant::now();
+    let first = eligible(id, Some(500_000_000));
+    assert_eq!(
+        budget.check(first.clone()).await.unwrap(),
+        Approval::Unavailable
+    );
+    assert_eq!(now.elapsed(), budget::BOUND);
+    assert_eq!(fake.asked().len(), 2);
+
+    let now = Instant::now();
+    assert_eq!(
+        budget
+            .check(first.with_key(Some("fixture-credential".into())))
+            .await
+            .unwrap(),
+        Approval::Unavailable
+    );
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert_eq!(fake.asked().len(), 3);
+
+    for (id, price) in [("over-budget", Some(1)), ("unknown", None)] {
+        let now = Instant::now();
+        let refused = budget
+            .check_until(eligible(id, price), None, now + budget::SUBMIT_WAIT)
+            .await
+            .unwrap_err();
+        assert_eq!(budget::refusal(&refused, 0).code, "spend_check_unavailable");
+        assert_eq!(now.elapsed(), budget::SUBMIT_WAIT);
+    }
+    fake.reply(Verdict::allow());
+    budget.check(priced("owner-back")).await.unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        budget.check(eligible(id, Some(500_000_000))).await.unwrap(),
+        Approval::Unavailable
+    );
+    assert_eq!(now.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_allowance_does_not_replace_a_card_or_unsettled_verdict() {
+    let fake = Fake::new([set()]).with_limits().stays_away();
+    let budget = fake.client();
+    budget.check(priced("remember-set")).await.unwrap();
+    let now = Instant::now();
+    assert!(matches!(
+        budget
+            .check_until(
+                eligible("card", Some(1)),
+                Some(SPENDING_TRACKER),
+                now + Duration::from_secs(2)
+            )
+            .await,
+        Err(CheckRefusal::CardUnanswered)
+    ));
+    assert_eq!(now.elapsed(), Duration::from_secs(2));
+
+    fake.reply(Verdict::wait(250));
+    let count = fake.asked().len();
+    let mut waiting = Box::pin(budget.check_until(
+        eligible("unsettled", Some(1)),
+        None,
+        Instant::now() + Duration::from_secs(2),
+    ));
+    tokio::select! {
+        _ = fake.wait_for_calls(count + 1) => {},
+        _ = &mut waiting => panic!("the wait verdict must not finish the question"),
+    }
+    fake.reply(Verdict::allow());
+    budget.check(priced("another-question")).await.unwrap();
+    assert!(matches!(
+        waiting.await,
+        Err(CheckRefusal::SpendingUnsettled)
+    ));
+    assert_eq!(
+        budget
+            .check(eligible("fresh-question", Some(1)))
+            .await
+            .unwrap(),
+        Approval::Unavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_last_live_question_after_refusal_cannot_use_allowance() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("checked-minute", 10),
+        Verdict::Refuse { limit: limit() },
+        Verdict::allow(),
+    ])
+    .with_limits()
+    .stays_away();
+    let budget = fake.client();
+    let mut hold = LiveHold::start(&budget, eligible("call", Some(10)), None)
+        .await
+        .unwrap();
+    hold.admitted(0);
+    hold.extend(30_000).await.unwrap();
+    assert_eq!(hold.next_at_ms(), 60_000);
+    // Another allow reopens the allowance, but cannot override this call's refusal.
+    budget.check(priced("other-question")).await.unwrap();
+    assert!(matches!(
+        hold.extend(60_000).await,
+        Err(CheckRefusal::Limit(_))
+    ));
+    assert_eq!(fake.asked()[1], fake.asked()[3]);
+    fill_outage_allowance(&budget).await;
+    hold.release().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_allowance_keeps_the_last_granted_minute_and_same_hold() {
+    for recover in [false, true] {
+        let fake = Fake::new([Verdict::allow_with_hold("same-hold", 100_000_000)])
+            .with_limits()
+            .stays_away();
+        let budget = fake.client();
+        let mut hold = LiveHold::start(&budget, eligible("call", Some(100_000_000)), None)
+            .await
+            .unwrap();
+        hold.admitted(0);
+        for at in [30_000, 90_000, 150_000, 210_000, 270_000] {
+            assert_eq!(hold.next_at_ms(), at);
+            assert_eq!(hold.extend(at).await.unwrap(), None);
+        }
+        assert_eq!(hold.next_at_ms(), 330_000);
+        hold.extend(330_000).await.unwrap();
+        assert_eq!(hold.next_at_ms(), 331_000);
+        let asked = fake.asked();
+        for (i, request) in asked[1..].iter().enumerate() {
+            assert_eq!(request["request_id"], format!("call:minute-{}", i + 1));
+            assert_eq!(request["hold_id"], "same-hold");
+        }
+        assert_eq!(asked.len(), 7);
+        if recover {
+            fake.reply(Verdict::allow_with_hold("same-hold", 100_000_000));
+            hold.extend(345_000).await.unwrap();
+            assert_eq!(fake.asked().last(), asked.last());
+            assert_eq!(hold.next_at_ms(), 390_000);
+            hold.extend(390_000).await.unwrap();
+            assert_eq!(hold.next_at_ms(), 450_000);
+            assert_eq!(
+                budget
+                    .check(eligible("new-outage", Some(400_000_000)))
+                    .await
+                    .unwrap(),
+                Approval::Unavailable
+            );
+        } else {
+            hold.extend(359_999).await.unwrap();
+            assert_eq!(hold.next_at_ms(), 360_000);
+            let ended = hold.extend(360_000).await.unwrap_err();
+            assert_eq!(
+                budget::failure(&ended, 360_000).code,
+                "spend_check_unavailable"
+            );
+        }
+        hold.release().await;
+        assert_eq!(*fake.releases.lock().unwrap(), ["same-hold"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_allowance_counts_minutes_without_a_hold_and_preserves_usage_id() {
+    for recover in [false, true] {
+        let fake = Fake::new([set()]).with_limits().stays_away();
+        let budget = fake.client();
+        budget.check(priced("remember-set")).await.unwrap();
+        let mut hold =
+            LiveHold::start(&budget, eligible("first-question", Some(150_000_000)), None)
+                .await
+                .unwrap();
+        assert_eq!(hold.usage_id(), None);
+        hold.admitted(0);
+        for at in [30_000, 90_000] {
+            assert_eq!(hold.next_at_ms(), at);
+            hold.extend(at).await.unwrap();
+        }
+        assert_eq!(hold.next_at_ms(), 150_000);
+        assert_eq!(hold.extend(150_000).await.unwrap(), None);
+        assert_eq!(
+            hold.next_at_ms(),
+            151_000,
+            "the next minute does not fit, but grace remains"
+        );
+        if recover {
+            fake.reply(Verdict::allow_with_hold("first-hold", 150_000_000));
+            assert_eq!(hold.extend(151_000).await.unwrap(), Some("first-question"));
+            assert_eq!(hold.usage_id(), Some("first-question"));
+        } else {
+            assert_eq!(hold.extend(299_999).await.unwrap(), None);
+            assert!(matches!(
+                hold.extend(300_000).await,
+                Err(CheckRefusal::Unavailable)
+            ));
+        }
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 6);
+        assert!(asked[1..].iter().all(|question| question == &asked[1]));
+        hold.release().await;
+        assert_eq!(fake.releases.lock().unwrap().len(), usize::from(recover));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -383,4 +612,13 @@ async fn spend_outage_fonso_waits_even_when_the_last_word_is_none() {
         .unwrap()
         .iter()
         .all(|sent| sent == &request));
+
+    owner.stack.reply(set());
+    budget.check(priced("remember-set")).await.unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        budget.media_verdict(request).await.unwrap_err(),
+        Unanswered::TimedOut
+    );
+    assert_eq!(now.elapsed(), Duration::from_secs(60));
 }

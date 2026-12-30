@@ -64,6 +64,7 @@ struct Fixture {
 #[derive(Default)]
 struct FixtureOptions {
     local: bool,
+    image: bool,
     declared: bool,
     expire_at_vault: bool,
     bias_limit: Option<cortexkit_role_media::bias::BiasLimit>,
@@ -133,15 +134,27 @@ impl Fixture {
             clock.clone(),
             &config,
         ));
-        let mut fact = Fact::new(
-            Kind::Transcribe,
-            provider.into(),
-            "fixture-model".into(),
-            options.local,
-            vec!["audio/wav".into()],
-            LatencyClass::Batch,
-        )
-        .with_max_duration_ms(2_000);
+        let mut fact = if options.image {
+            Fact::new(
+                Kind::Image,
+                provider.into(),
+                "fixture-model".into(),
+                options.local,
+                vec!["image/png".into()],
+                LatencyClass::Batch,
+            )
+            .with_sizes(vec!["small".into()])
+        } else {
+            Fact::new(
+                Kind::Transcribe,
+                provider.into(),
+                "fixture-model".into(),
+                options.local,
+                vec!["audio/wav".into()],
+                LatencyClass::Batch,
+            )
+            .with_max_duration_ms(2_000)
+        };
         fact.bias_limit = options.bias_limit;
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
         let trust = crate::catalog::fake::ScriptedTrust::verified();
