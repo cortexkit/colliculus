@@ -2499,6 +2499,14 @@ async fn damaged_after_registration(table: &str, bootstrapped: bool) {
         )
         .await;
     }
+    // Nothing announces the moment at which start-up meets the damage.
+    timeout(Duration::from_secs(5), async {
+        while health(&mut module).await["status"] != "failing" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("start-up must find the damage");
     assert_damaged_health_and_bind(&mut module).await;
     stop_store_fixture(&mut module, &mut child).await;
     let after = store_files(&path);
