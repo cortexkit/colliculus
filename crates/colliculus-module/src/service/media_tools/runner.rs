@@ -957,7 +957,9 @@ fn requirements(input: &JobInput) -> MediaRequirements {
             req.engine.size.clone_from(&image.size);
             req.engine.resolution.clone_from(&image.resolution);
             req.engine.format.clone_from(&image.format);
-            req.aspect_ratio.clone_from(&image.aspect_ratio);
+            // No aspect ratio: routing knows ratios only for video engines and refuses
+            // every image engine that is asked for one. The order was checked against
+            // the ratios of the pinned engine when it came in.
         }
         JobInput::Video(video) => {
             req.aspect_ratio.clone_from(&video.aspect_ratio);
@@ -996,12 +998,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_task_id_is_short_and_easy_to_copy() {
+        let mint = crate::service::media_tools::store::mint_task_id;
+        let ids: std::collections::BTreeSet<_> = (0..100).map(|_| mint()).collect();
+        assert_eq!(ids.len(), 100);
+        for id in ids {
+            let random = id.strip_prefix("media-").unwrap();
+            assert_eq!(random.len(), 8, "{id}");
+            assert!(!random.contains(['0', '1', 'i', 'l', 'o']), "{id}");
+        }
+    }
+
+    #[test]
     fn a_silent_video_doesnt_ask_for_an_engine_without_sound() {
         for (audio, asked) in [(None, None), (Some(false), None), (Some(true), Some(true))] {
             let mut video = cortexkit_role_media::jobs::VideoInput::new("shape".into(), 3);
             video.audio = audio;
             assert_eq!(requirements(&JobInput::Video(video)).audio, asked);
         }
+    }
+
+    #[test]
+    fn an_images_aspect_ratio_isnt_asked_of_routing() {
+        let mut image = cortexkit_role_media::jobs::ImageInput::new("shape".into())
+            .with_aspect_ratio("16:9".into());
+        image.resolution = Some("1k".into());
+        let asked = serde_json::to_value(requirements(&JobInput::Image(image))).unwrap();
+        assert_eq!(asked, json!({"resolution": "1k"}));
     }
 
     use crate::{

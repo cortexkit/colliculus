@@ -623,7 +623,7 @@ impl MediaTools {
         };
         let quote = pricing::quote_task(entry.as_ref(), &engine, &input, count)
             .map_err(|_| Code::PriceUnknown)?;
-        let id = colliculus_core::budget::mint_request_id();
+        let id = super::store::mint_task_id();
         let verdict_request = quote.map(|quote| {
             let mut request = VerdictRequest::new(
                 &id,

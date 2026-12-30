@@ -135,6 +135,7 @@ impl Status {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Task {
+    /// See [`mint_task_id`].
     pub id: String,
     #[serde(skip)]
     pub revision: i64,
@@ -702,6 +703,22 @@ impl Tasks {
             .map_err(error);
         rows
     }
+}
+
+/// The id of a new task, such as `media-k7x2m9qd`. Models copy it by hand, so it's
+/// short and has no characters that look alike. It is also the `request_id` of the
+/// task's spending question: Alfonso finds the approval card of a task by it. Eight
+/// characters keep it unique for the orders that one computer ever places.
+pub(super) fn mint_task_id() -> String {
+    const LETTERS: &[u8; 31] = b"23456789abcdefghjkmnpqrstuvwxyz";
+    // The first 48 bits of such a UUID are random.
+    let mut random = uuid::Uuid::new_v4().as_u128() >> 80;
+    let mut id = String::from("media-");
+    for _ in 0..8 {
+        id.push(char::from(LETTERS[(random % 31) as usize]));
+        random /= 31;
+    }
+    id
 }
 
 fn tracker_wait_ended(task_id: &str, delay: TrackerDelay) {
