@@ -230,7 +230,7 @@ async fn classify(
         _ => Outcome::Unavailable,
     };
     let retry_after_ms = http::retry_after_ms(&headers);
-    let code = common::unauthorized(status, outcome);
+    let code = common::unauthorized(status, &outcome);
     let failure = common::failure(outcome, code, retry_after_ms, contract.message());
     Miss::from_status(answered, &headers, failure)
 }

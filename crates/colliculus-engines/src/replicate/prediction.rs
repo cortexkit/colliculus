@@ -85,7 +85,7 @@ impl Replicate {
                 402 => Outcome::Billing,
                 _ => Outcome::Refused,
             };
-            let code = common::unauthorized(status.as_u16(), outcome);
+            let code = common::unauthorized(status.as_u16(), &outcome);
             let failure = common::failure(outcome, code, http::retry_after_ms(&headers), FAILURE);
             return Err(Miss::from_status(status, &headers, failure));
         }

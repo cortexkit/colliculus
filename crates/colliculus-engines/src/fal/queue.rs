@@ -275,7 +275,7 @@ impl Reply {
             200..=299 => Outcome::MalformedReply,
             _ => Outcome::Unavailable,
         };
-        let code = common::unauthorized(status, outcome);
+        let code = common::unauthorized(status, &outcome);
         common::failure(outcome, code, http::retry_after_ms(&self.headers), FAILURE)
     }
 }
