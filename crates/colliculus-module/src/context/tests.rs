@@ -825,7 +825,7 @@ async fn prefrontal_board_replays_prefrontal_samples() {
     );
     assert_eq!(
         board.render(),
-        "- Finished planning (Working, 1 done)\n- Ship board (Working, 2 done)\n  - [pending] Plan\n  - [active] Implement (eta 1970-01-01T00:05:00Z)\n  - [blocked] Review (waiting on BUILD) (eta 1970-01-01T06:00:00.300Z)"
+        "Each item names a goal. None of them is reached yet, also where it reads like a fact.\n- Finished planning (Working, 1 done)\n- Ship board (Working, 2 done)\n  - [pending] Plan\n  - [active] Implement (eta 1970-01-01T00:05:00Z)\n  - [blocked] Review (waiting on BUILD) (eta 1970-01-01T06:00:00.300Z)"
     );
     let empty = replies[1].clone().unwrap();
     assert_eq!((empty.board_seq, empty.lanes.len()), (2, 0));

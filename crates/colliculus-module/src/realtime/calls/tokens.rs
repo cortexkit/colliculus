@@ -51,7 +51,17 @@ impl Calls {
         input: claims::TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         crate::realtime::check_token_members(&input.request)?;
-        self.claimed_token(principal, input).await
+        let opened = (
+            input.request.call_id.clone(),
+            input.request.agent_id.clone(),
+            input.request.model.clone(),
+        );
+        let answer = self.claimed_token(principal, input).await?;
+        // Also for each renewal. Without it a call that went well leaves no trace, and
+        // nobody can tell later which model it ran on.
+        let (call_id, agent_id, model) = opened;
+        tracing::info!(call_id, agent_id, model, "call permission given");
+        Ok(answer)
     }
 
     // Reserve only after catalog eligibility has been checked and before any fork or admission.

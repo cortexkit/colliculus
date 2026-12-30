@@ -116,7 +116,8 @@ pub struct BoardItem {
 }
 
 impl Board {
-    /// The board as short indented lines for a spoken model to read.
+    /// The board as short indented lines for a spoken model to read. Items name what
+    /// will be true, "0.2 is public", and a voice took that for what is true already.
     pub fn render(&self) -> String {
         let text = |value: &Value| match value {
             Value::String(text) => text.clone(),
@@ -142,7 +143,10 @@ impl Board {
         if out.is_empty() {
             "(no open lanes)".into()
         } else {
-            out.join("\n")
+            format!(
+                "Each item names a goal. None of them is reached yet, also where it reads like a fact.\n{}",
+                out.join("\n")
+            )
         }
     }
 }

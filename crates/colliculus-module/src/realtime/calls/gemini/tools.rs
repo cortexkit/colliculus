@@ -71,6 +71,16 @@ impl Tool {
         }
     }
 
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Ask(_) => "ask",
+            Self::HandOff => "hand_off",
+            Self::CheckReplies => "check_replies",
+            Self::Wait => "wait_for_user",
+            Self::Invalid => "invalid",
+        }
+    }
+
     fn watch_name(&self) -> Option<WatchTool> {
         match self {
             Self::Ask(_) => Some(WatchTool::Ask),
@@ -127,6 +137,12 @@ impl Calls {
         }
         live.active(self.now());
         let tool = Tool::parse(live.model, &request);
+        // Shows later whether the voice looked something up or only said so.
+        tracing::info!(
+            call_id = request.call_id,
+            tool = tool.label(),
+            "voice tool call"
+        );
         let deadline =
             received + Duration::from_millis(15_000_u64.saturating_sub(request.elapsed_ms));
         let (result, receive) = watch::channel(None);
