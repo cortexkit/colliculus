@@ -184,7 +184,32 @@ pub(super) fn routes_ratio(routed: &Map<String, Value>, ratio: &str) -> bool {
     routed
         .get("capability.aspect_ratios")
         .and_then(Value::as_array)
-        .is_none_or(|ratios| ratios.iter().any(|entry| entry.as_str() == Some(ratio)))
+        .is_none_or(|ratios| {
+            let mut entries = ratios.iter().filter_map(Value::as_str);
+            entries.any(|entry| same_ratio(entry, ratio))
+        })
+}
+
+/// A provider's own list can name a shape by its size, such as "1280:720", where the
+/// tool says "16:9".
+fn same_ratio(one: &str, other: &str) -> bool {
+    let sides = |ratio: &str| {
+        let (width, height) = ratio.split_once(':')?;
+        let sides = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+        (sides.0 > 0 && sides.1 > 0).then_some((u64::from(sides.0), u64::from(sides.1)))
+    };
+    one == other
+        || sides(one)
+            .zip(sides(other))
+            .is_some_and(|((w, h), (x, y))| w * y == x * h)
+}
+
+/// The engine's own spelling of a ratio, whichever of the two a Fonso wrote.
+pub(super) fn engine_ratio(engine: &Engine, ratio: String) -> String {
+    let mut own = engine.aspect_ratios.iter().flatten();
+    own.find(|own| same_ratio(own, &ratio))
+        .cloned()
+        .unwrap_or(ratio)
 }
 
 impl TypicalOutput {

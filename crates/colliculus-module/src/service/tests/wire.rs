@@ -2314,7 +2314,7 @@ fn store_files(path: &std::path::Path) -> Vec<Option<Vec<u8>>> {
     .collect()
 }
 
-async fn register_store_fixture(daemon: &Daemon, initially_not_ready: bool) -> TcpStream {
+async fn register_store_fixture(daemon: &Daemon) -> TcpStream {
     let (mut module, _) = daemon.accept().await;
     let hello = read_frame(&mut module).await;
     assert_eq!(hello.header.ty, FrameType::Hello);
@@ -2323,14 +2323,7 @@ async fn register_store_fixture(daemon: &Daemon, initially_not_ready: bool) -> T
         body["manifest"]["role_declarations"]["media-provider/v1"]["engines"],
         json!([])
     );
-    assert_eq!(
-        body["manifest"]["ready"],
-        if initially_not_ready {
-            json!(false)
-        } else {
-            Value::Null
-        }
-    );
+    assert_eq!(body["manifest"]["ready"], Value::Null);
     write_frame(
         &mut module,
         FrameType::HelloAck,
@@ -2359,8 +2352,11 @@ async fn assert_damaged_health_and_bind(module: &mut TcpStream) {
     let bind = bind_reply(module).await;
     assert_eq!(bind.header.ty, FrameType::Error);
     let refusal: Value = serde_json::from_slice(&bind.body).unwrap();
-    assert_eq!(refusal["code"], "not_ready");
+    // Not "not_ready", which makes callers ask again for ever.
+    assert_eq!(refusal["code"], "store_damaged");
     assert_eq!(refusal["message"], DAMAGED_HEALTH_SUMMARY);
+    assert_eq!(refusal["detail"]["retryable"], false);
+    assert_eq!(refusal["detail"]["causes"][0]["code"], "database_damaged");
 }
 
 async fn stop_store_fixture(module: &mut TcpStream, child: &mut Child) {
@@ -2406,7 +2402,7 @@ async fn damaged_before_registration(
     assert_eq!(store_files(&path), before);
 
     let mut child = daemon.spawn("real").await;
-    let mut module = register_store_fixture(&daemon, true).await;
+    let mut module = register_store_fixture(&daemon).await;
     assert_damaged_health_and_bind(&mut module).await;
 
     // A settings change cannot restart recovery or take the module out of failing health.
@@ -2484,20 +2480,8 @@ async fn damaged_after_registration(table: &str, bootstrapped: bool) {
     let before = store_files(&path);
 
     let mut child = daemon.spawn("real").await;
-    let mut module = register_store_fixture(&daemon, false).await;
+    let mut module = register_store_fixture(&daemon).await;
     let _consumer = accept_without_vault(&daemon).await;
-    let update = read_frame(&mut module).await;
-    let body: Value = serde_json::from_slice(&update.body).unwrap();
-    assert_eq!(body["op"], "catalog.update");
-    assert_eq!(body["ready"], false);
-    write_frame(
-        &mut module,
-        FrameType::Response,
-        0,
-        update.header.corr,
-        json!({"op":"catalog.update"}),
-    )
-    .await;
     if bootstrapped {
         let update = read_frame(&mut module).await;
         let body: Value = serde_json::from_slice(&update.body).unwrap();
@@ -2552,7 +2536,7 @@ async fn supervised_startup_store_with_unread_startup_page_damage_still_starts()
     break_page(&path, at);
 
     let mut child = daemon.spawn("real").await;
-    let mut module = register_store_fixture(&daemon, false).await;
+    let mut module = register_store_fixture(&daemon).await;
     let _consumer = accept_without_vault(&daemon).await;
     timeout(Duration::from_secs(5), async {
         loop {

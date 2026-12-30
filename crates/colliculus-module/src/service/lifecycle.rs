@@ -154,7 +154,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     // connection asks. So registration names no engine, and they are declared as
     // soon as they are known. The settings arrive later as well, so the default
     // call model stands in for the chosen one.
-    let mut manifest = manifest_for(
+    let manifest = manifest_for(
         &EngineCatalog::from_engines(Vec::new()),
         super::IMAGE_TOOLS_ENABLED,
         config::DEFAULT_CALL_MODEL,
@@ -172,7 +172,6 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         rows,
     });
     if launch.is_none() {
-        manifest.ready = Some(false);
         module.0.mark_damaged();
     }
     let result = serve_managed(manifest, module.clone(), launch).await;
@@ -196,6 +195,9 @@ fn open_store(path: &std::path::Path) -> Result<Store, Refusal> {
 }
 
 pub(super) const DATABASE_DAMAGED: &str = "database_damaged";
+/// Not "not ready", which the daemon and callers take as "ask again": nothing here
+/// gets better before the person acts.
+const STORE_DAMAGED: &str = "store_damaged";
 const DAMAGED_SUMMARY: &str = "Voice messages, calls and media don't work, because the database of Voice and Media is damaged. Run `ck doctor`.";
 
 pub(super) fn database_damaged(error: &Refusal) -> bool {
@@ -751,7 +753,9 @@ impl ModuleHandler for ManagedHandler {
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
         match self.0.running() {
             Some(running) => running.handler.on_bind(request).await,
-            None if self.0.is_damaged() => BindDecision::reject("not_ready", DAMAGED_SUMMARY),
+            None if self.0.is_damaged() => {
+                BindDecision::reject_with_detail(STORE_DAMAGED, DAMAGED_SUMMARY, damaged_detail())
+            }
             None => BindDecision::reject("not_ready", "startup recovery has not completed"),
         }
     }
@@ -797,16 +801,26 @@ impl ModuleHandler for ManagedHandler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         match self.0.running() {
             Some(running) => running.handler.handle(ctx, body).await,
+            None if self.0.is_damaged() => HandlerOutcome::ErrorWithDetail {
+                code: STORE_DAMAGED.into(),
+                message: DAMAGED_SUMMARY.into(),
+                detail: damaged_detail(),
+            },
             None => HandlerOutcome::Error {
                 code: "not_ready".into(),
-                message: if self.0.is_damaged() {
-                    DAMAGED_SUMMARY
-                } else {
-                    "startup recovery has not completed"
-                }
-                .into(),
+                message: "startup recovery has not completed".into(),
             },
         }
+    }
+}
+
+fn damaged_detail() -> serde_json::Value {
+    let detail = serde_json::json!({
+        "class": "permanent", "retryable": false, "reason": DATABASE_DAMAGED,
+    });
+    match crate::causes::damaged_store() {
+        Some(causes) => causes.add_to_detail(Some(detail)),
+        None => detail,
     }
 }
 
@@ -872,7 +886,6 @@ async fn serve_managed(
             Ok(boot) => Arc::new(boot),
             Err(error) if database_damaged(&error) => {
                 module.0.mark_damaged();
-                let _ = handle.set_ready(false).await;
                 return std::future::pending().await;
             }
             Err(error) => return Err(error),
@@ -884,7 +897,6 @@ async fn serve_managed(
             () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => return Ok(()),
             _ = start.wait_for(|start| matches!(start, Start::Damaged)) => {}
         }
-        let _ = handle.set_ready(false).await;
         boot.publisher.withdraw_engines().await;
         std::future::pending().await
     };

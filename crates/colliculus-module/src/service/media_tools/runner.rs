@@ -962,12 +962,12 @@ fn requirements(input: &JobInput) -> MediaRequirements {
             req.engine.size.clone_from(&image.size);
             req.engine.resolution.clone_from(&image.resolution);
             req.engine.format.clone_from(&image.format);
-            // No aspect ratio: routing knows ratios only for video engines and refuses
-            // every image engine that is asked for one. The order was checked against
-            // the ratios of the pinned engine when it came in.
+            // No aspect ratio, here and below: routing knows ratios only for video
+            // engines, and there it compares the text, so that "16:9" isn't "1280:720".
+            // It would refuse engines that can do it. The order was checked against the
+            // ratios of the pinned engine when it came in.
         }
         JobInput::Video(video) => {
-            req.aspect_ratio.clone_from(&video.aspect_ratio);
             req.engine.resolution.clone_from(&video.resolution);
             req.engine.format.clone_from(&video.format);
             req.output_duration_ms = Some(video.duration_s.saturating_mul(1000));
@@ -1024,12 +1024,17 @@ mod tests {
     }
 
     #[test]
-    fn an_images_aspect_ratio_isnt_asked_of_routing() {
+    fn an_aspect_ratio_isnt_asked_of_routing() {
         let mut image = cortexkit_role_media::jobs::ImageInput::new("shape".into())
             .with_aspect_ratio("16:9".into());
         image.resolution = Some("1k".into());
         let asked = serde_json::to_value(requirements(&JobInput::Image(image))).unwrap();
         assert_eq!(asked, json!({"resolution": "1k"}));
+
+        let mut video = cortexkit_role_media::jobs::VideoInput::new("shape".into(), 3);
+        video.aspect_ratio = Some("16:9".into());
+        let asked = serde_json::to_value(requirements(&JobInput::Video(video))).unwrap();
+        assert_eq!(asked, json!({"output_duration_ms": 3000}));
     }
 
     use crate::{

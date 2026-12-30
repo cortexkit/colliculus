@@ -324,7 +324,7 @@ fn video(
     let VideoArgs {
         prompt,
         duration_s,
-        aspect_ratio,
+        mut aspect_ratio,
         start_image,
         resolution,
         audio,
@@ -337,10 +337,10 @@ fn video(
     let start_image = match limits {
         Some(limits) => Some((start_image.ok_or_else(|| limits.required())?, limits)),
         None => {
-            let ratio = aspect_ratio
-                .as_deref()
-                .ok_or_else(|| Code::field("aspect_ratio"))?;
-            member(&engine.aspect_ratios, Some(ratio), "aspect_ratio")?;
+            let ratio = aspect_ratio.ok_or_else(|| Code::field("aspect_ratio"))?;
+            let ratio = models::engine_ratio(engine, ratio);
+            member(&engine.aspect_ratios, Some(&ratio), "aspect_ratio")?;
+            aspect_ratio = Some(ratio);
             None
         }
     };
@@ -550,6 +550,42 @@ mod tests {
             panic!("expected video input");
         };
         assert_eq!(input.audio, Some(false));
+    }
+
+    #[test]
+    fn a_ratio_that_the_provider_names_by_its_size_is_taken_in_both_spellings() {
+        let row = crate::budget::engine_row(&MediaKind::Video.kind(), "runway", "gen4.5").unwrap();
+        // What the Model Catalog says about this model.
+        let facts = [(
+            "capability.aspect_ratios".into(),
+            json!(["1280:720", "720:1280"]),
+        )]
+        .into_iter()
+        .collect();
+        let ordered = |ratio: &str| {
+            let args = json!({"provider":"runway", "model":"gen4.5", "prompt":"Bird",
+                "aspect_ratio":ratio, "duration_s":5});
+            match normalize(MediaKind::Video, args, &row.engine, &facts) {
+                Ok(order) => match order.input {
+                    JobInput::Video(video) => video.aspect_ratio,
+                    _ => panic!("expected a video"),
+                },
+                Err(error) => {
+                    assert_eq!(error.detail.unwrap()["field"], "aspect_ratio");
+                    None
+                }
+            }
+        };
+        for (written, sent) in [
+            ("16:9", Some("16:9")),
+            ("1280:720", Some("16:9")),
+            ("9:16", Some("9:16")),
+            ("1:1", None),
+            ("0:0", None),
+            ("wide", None),
+        ] {
+            assert_eq!(ordered(written).as_deref(), sent, "{written}");
+        }
     }
 
     #[test]
