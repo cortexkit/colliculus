@@ -194,7 +194,7 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         findings.push(with_recovery(finding(
             "store.corrupt",
             Severity::Error,
-            "Voice and Media's store failed its integrity check.",
+            "Voice and Media's store failed its integrity check. To begin with an empty one, stop Voice and Media, rename media.sqlite in its data folder and start it again.",
             vec![
                 path_evidence("store_path", &path)?,
                 count("problem_count", state.problems)?,
@@ -280,7 +280,7 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
     Ok(vec![with_recovery(finding(
         "store.unreadable",
         Severity::Error,
-        "Voice and Media can't read its store, so voice messages, calls and media won't work.",
+        "Voice and Media can't read its store, so voice messages, calls and media won't work. To begin with an empty one, stop Voice and Media, rename media.sqlite in its data folder and start it again.",
         vec![path_evidence("store_path", path)?],
     )?)?])
 }
@@ -306,6 +306,8 @@ fn not_read(reason: &NotRead) -> Result<Finding, CheckError> {
         .map_err(|_| CheckError)
 }
 
+/// The short sentence names the way out, too: `ck` before 0.25.68 shows neither the
+/// detail nor the commands.
 fn with_recovery(finding: Finding) -> Result<Finding, CheckError> {
     finding
         .with_detail(
