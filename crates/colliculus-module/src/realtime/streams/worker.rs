@@ -135,6 +135,7 @@ impl Streams {
                     run.budget_cost,
                     run.request.decision_id.clone(),
                 )
+                .with_outage_allowance(true)
                 .with_key(key);
             let key = PendingKey::live(
                 "media.stream_transcribe",

@@ -5,7 +5,7 @@
 
 use super::super::*;
 use crate::{
-    budget::tests::{key_limit, limit, Answer, Fake as BudgetFake},
+    budget::tests::{fill_outage_allowance, key_limit, limit, Answer, Fake as BudgetFake},
     context::DirectoryInputs,
     peers::fake::{
         RecordingContextInputs, RecordingVault, RoutingPeerFake, RunnerFake, RunnerReply,
@@ -723,9 +723,7 @@ async fn spend_limit_paying_key_gets_its_own_check_after_twelve_seconds_of_setup
             false,
         ),
         (
-            BudgetFake::new([allow().into(), Answer::Slow])
-                .with_limits()
-                .stays_away(),
+            BudgetFake::new([allow()]).with_limits().stays_away(),
             false,
             true,
         ),
@@ -749,8 +747,20 @@ async fn spend_limit_paying_key_gets_its_own_check_after_twelve_seconds_of_setup
         );
 
         let begun = tokio::time::Instant::now();
-        let answer = f.token(request(Some(OFFER))).await;
-        let asked = budget.asked();
+        let mut token = Box::pin(f.token(request(Some(OFFER))));
+        if silent {
+            tokio::select! {
+                _ = budget.wait_for_calls(1) => {},
+                _ = &mut token => panic!("the first question must precede call setup"),
+            }
+            fill_outage_allowance(&f.calls.budget).await;
+            budget.reply(Answer::Slow);
+        }
+        let answer = token.await;
+        let mut asked = budget.asked();
+        if silent {
+            asked.remove(1); // The question that used up the allowance, not part of this call.
+        }
         if missing {
             assert!(asked.is_empty());
         } else {

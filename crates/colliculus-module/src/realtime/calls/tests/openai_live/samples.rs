@@ -9,8 +9,8 @@ use super::{
     token::{allow, request, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL},
 };
 use crate::budget::tests::{
-    astro_sample, contract_sample, error_frame, limit, limits_none, sample, Answer,
-    Fake as BudgetFake,
+    astro_sample, contract_sample, error_frame, fill_outage_allowance, limit, limits_none,
+    limits_set, sample, Answer, Fake as BudgetFake,
 };
 use cortexkit_role_budget::{Period, Scope, SpendLimit, Verdict};
 
@@ -307,6 +307,7 @@ async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_
         let budget = BudgetFake::new([
             allow().into(),
             Answer::Absent,
+            Answer::Absent,
             Verdict::wait(5_000).into(),
             Verdict::wait(5_000).into(),
         ])
@@ -314,38 +315,39 @@ async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_
         let f = LiveFixture::new(budget.clone());
         f.routing.set_admission_ttl_ms(600_000);
         f.token(request(Some(OFFER))).await.unwrap();
+        fill_outage_allowance(&f.calls.budget).await;
         f.advance(30_000);
-        budget.wait_for_calls(2).await;
-        f.advance(1_000);
         budget.wait_for_calls(3).await;
-        f.advance(5_000);
+        f.advance(1_000);
         budget.wait_for_calls(4).await;
+        f.advance(5_000);
+        budget.wait_for_calls(5).await;
         budget.reply(if recover {
             allow()
         } else {
             Verdict::wait(5_000)
         });
         f.advance(5_000);
-        budget.wait_for_calls(5).await;
+        budget.wait_for_calls(6).await;
         let asked = budget.asked();
-        assert!(asked[1..].iter().all(|question| question == &asked[1]));
+        assert!(asked[2..].iter().all(|question| question == &asked[2]));
         assert_eq!(closes(&f), 0);
 
         if recover {
             // The grant at 41 s buys through 120 s, so the next check is at 90 s.
             f.advance(48_999);
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(budget.asked().len(), 5);
+            assert_eq!(budget.asked().len(), 6);
             budget.reply(Verdict::wait(5_000));
             f.advance(1);
-            budget.wait_for_calls(6).await;
-            assert_ne!(budget.asked()[5]["request_id"], asked[1]["request_id"]);
+            budget.wait_for_calls(7).await;
+            assert_ne!(budget.asked()[6]["request_id"], asked[2]["request_id"]);
             budget.reply(allow());
             f.advance(5_000);
-            budget.wait_for_calls(7).await;
+            budget.wait_for_calls(8).await;
             assert_eq!(closes(&f), 0);
         } else {
-            for count in 6..=8 {
+            for count in 7..=9 {
                 budget.reply(Verdict::wait(5_000));
                 f.advance(5_000);
                 budget.wait_for_calls(count).await;
@@ -377,9 +379,10 @@ async fn spend_outage_live_call_recovers_after_275_seconds_or_ends_at_300() {
         let f = LiveFixture::new(budget.clone());
         f.routing.set_admission_ttl_ms(600_000);
         f.token(request(Some(OFFER))).await.unwrap();
+        fill_outage_allowance(&f.calls.budget).await;
         let started = f.calls.now();
         let tick = |elapsed| f.advance(started + elapsed - f.calls.now());
-        let mut count = 1;
+        let mut count = 2;
         for at in [30, 31, 33, 37, 45]
             .into_iter()
             .chain((60..=270).step_by(15))
@@ -400,8 +403,8 @@ async fn spend_outage_live_call_recovers_after_275_seconds_or_ends_at_300() {
             budget.wait_for_calls(count + 2).await;
         }
         let asked = budget.asked();
-        assert_eq!(asked[1]["hold_id"], HOLD);
-        assert!(asked[1..].iter().all(|question| question == &asked[1]));
+        assert_eq!(asked[2]["hold_id"], HOLD);
+        assert!(asked[2..].iter().all(|question| question == &asked[2]));
         assert!(budget.releases.lock().unwrap().is_empty());
         tick(299_999);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -448,6 +451,7 @@ async fn spend_unsettled_a_twenty_second_call_asks_only_once() {
 async fn spend_limit_sample_call_start_waits_ten_seconds_but_a_gone_caller_stops_waiting() {
     let budget = BudgetFake::new([Answer::Absent]).with_limits().stays_away();
     let f = LiveFixture::new(budget.clone());
+    fill_outage_allowance(&f.calls.budget).await;
     let started = tokio::time::Instant::now();
     let served = refused_key(&f, || {}).await;
     assert_eq!(served["answer"]["code"], "spend_check_unavailable");
@@ -495,6 +499,31 @@ async fn spend_outage_call_starts_at_once_when_the_owner_said_no_limits() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_outage_call_uses_allowance_after_one_unanswered_try() {
+    use colliculus_core::budget::{Attribution, BOUND};
+
+    let budget = BudgetFake::new([limits_set(), Answer::Slow])
+        .with_limits()
+        .stays_away();
+    let f = LiveFixture::new(budget.clone());
+    f.calls
+        .budget
+        .check(Attribution::default().request("remember-set".into(), Some(1), None))
+        .await
+        .unwrap();
+    f.vendor.unchecked_start.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    f.token(request(Some(OFFER))).await.unwrap();
+    assert_eq!(started.elapsed(), BOUND);
+    assert_eq!(budget.asked().len(), 2);
+    assert!(
+        matches!(f.record().unwrap().work, Work::OpenaiLive(binding) if binding.hold_id.is_none())
+    );
+    assert!(budget.releases.lock().unwrap().is_empty());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_limit_sample_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
     let budget = BudgetFake::new([allow()]).with_limits().stays_away();
     let f = LiveFixture::new(budget.clone());
@@ -504,8 +533,9 @@ async fn spend_limit_sample_call_ends_at_five_minutes_with_its_usage_and_one_hol
         seconds: Some("18.75".into()),
     });
     f.token(request(Some(OFFER))).await.unwrap();
+    fill_outage_allowance(&f.calls.budget).await;
     let mut watch = watch(&f);
-    for (count, minute) in [(2, 1), (3, 2), (4, 3), (5, 4)] {
+    for (count, minute) in [(3, 1), (4, 2), (5, 3), (6, 4)] {
         f.advance(60_000);
         budget.wait_for_calls(count).await;
         assert!(!f.record().unwrap().terminal, "ended at minute {minute}");
@@ -523,7 +553,7 @@ async fn spend_limit_sample_call_ends_at_five_minutes_with_its_usage_and_one_hol
     assert_eq!(failure.retry_after_ms, Some(5000));
     let [usage] = <[_; 1]>::try_from(f.usage()).unwrap();
     assert_eq!(usage.measurements[0].quantity, "18.75");
-    assert!(budget.asked()[1..]
+    assert!(budget.asked()[2..]
         .iter()
         .all(|request| request["hold_id"] == HOLD));
     let answer = f

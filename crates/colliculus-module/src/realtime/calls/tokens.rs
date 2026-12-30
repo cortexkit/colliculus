@@ -99,6 +99,7 @@ impl Calls {
                     cost,
                     Some(request.decision_id.clone()),
                 )
+                .with_outage_allowance(true)
                 .with_key(key);
             Some(
                 pending

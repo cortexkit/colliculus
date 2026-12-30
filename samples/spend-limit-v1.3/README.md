@@ -18,9 +18,9 @@ Version 1.3 adds the three `…-unsettled.json` samples.
 | `voice-message-refused-unsynced.json` | The same request refused because the other computers' totals can't be read. |
 | `voice-message-key-limit.json` | `media.status` of a voice message that was accepted and then ended before it was sent, because the provider key that routing chose has reached its own limit. |
 | `voice-message-card.json` | The same request refused while a Locked approval card is open. |
-| `voice-message-not-checked.json` | The same request refused because the Spending Tracker, which knows of limits, gave no answer for 15 seconds. |
+| `voice-message-not-checked.json` | The same request refused after 15 seconds without an answer from Spending Tracker when a spending limit applies and no outage allowance is available. |
 | `call-key-not-checked.json` | A `realtime.token` request refused for the same reason after ten seconds. |
-| `call-ended-not-checked.json` | The `ended` event and the ended answer of a GPT-Live call that went on for five minutes without an answer from the Spending Tracker. |
+| `call-ended-not-checked.json` | The `ended` event and the ended answer of a GPT-Live call that went on for five minutes without an answer from Spending Tracker and had no outage allowance left. |
 | `voice-message-unsettled.json` | A paid voice-message `media.submit` refused after fifteen seconds because Spending Tracker hasn't added up earlier spending yet. |
 | `call-key-unsettled.json` | A `realtime.token` request refused for the same reason after ten seconds. |
 | `call-ended-unsettled.json` | The `ended` event and the ended answer of a GPT-Live call whose allowed minute ran out while waiting for the next one to be checked. |

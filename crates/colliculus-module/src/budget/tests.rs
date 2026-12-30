@@ -23,6 +23,7 @@ mod outage;
 mod unpriced;
 mod unsettled;
 pub(crate) use outage::none as limits_none;
+pub(crate) use outage::{fill_outage_allowance, set as limits_set};
 
 fn sample_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.3")

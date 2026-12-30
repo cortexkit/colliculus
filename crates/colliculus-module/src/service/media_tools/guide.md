@@ -72,7 +72,8 @@ price when names go along. Use `action: "status"` to see the amounts for your ac
 If Spending Tracker isn't installed, an order can start without approval. Otherwise
 the tool waits up to a minute for a spending decision before refusing the order
 with `spend_check_unavailable`; if the person switched Spending Tracker off, it
-refuses right away.
+refuses right away. The outage allowance for voice messages, dictation and calls
+does not apply to a Fonso's orders, even for transcription.
 If Spending Tracker is still adding up earlier spending, the tool checks again for
 up to 30 seconds before returning `spending_unsettled`.
 
