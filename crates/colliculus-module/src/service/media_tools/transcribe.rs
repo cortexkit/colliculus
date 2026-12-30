@@ -25,11 +25,22 @@ use super::{
 const TRANSCRIBE_READ_MAX: u64 = 25 * 1024 * 1024;
 /// A transcript without the right spelling of names is better than a slow answer.
 const HINTS_BOUND: Duration = Duration::from_secs(2);
+/// Names for one and the same kind of file. An artifact is named by the first, while
+/// some engines list only another one.
+const SAME_KIND: &[&[&str]] = &[
+    &["audio/mp4", "audio/m4a", "audio/x-m4a"],
+    &["audio/mpeg", "audio/mp3"],
+    &["audio/wav", "audio/x-wav"],
+];
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Input {
     #[serde(flatten)]
     artifact: Artifact,
+    /// The engine's name for the kind of file, where the artifact has another. The
+    /// artifact keeps its own, since it's compared when the file is read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_as: Option<String>,
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
@@ -45,9 +56,11 @@ impl Input {
     }
 
     fn media_facts(&self) -> MediaValue {
-        self.artifact
-            .media_facts()
-            .with_duration_ms(self.duration_ms())
+        let mut media = self.artifact.media_facts();
+        if let Some(mime) = &self.sent_as {
+            media.mime.clone_from(mime);
+        }
+        media.with_duration_ms(self.duration_ms())
     }
 
     fn job_input(&self, audio: MediaValue) -> JobInput {
@@ -90,26 +103,21 @@ impl MediaTools {
             let stat = stat_artifact(&peer, id, u64::MAX, READ_BOUND)
                 .await
                 .map_err(unreadable)?;
-            if !engine
-                .formats
-                .iter()
-                .any(|mime| mime_matches(mime, &stat.mime))
-            {
-                return Err(wrong_kind_of_file(engine));
-            }
+            let kind = engine_kind(engine, &stat.mime).ok_or_else(|| wrong_kind_of_file(engine))?;
             if stat.size > cap {
                 return Err(too_large(cap));
             }
             let (artifact, bytes) = read_artifact(peer, stat, READ_BOUND)
                 .await
                 .map_err(unreadable)?;
-            let duration_ms = measure_duration(bytes, artifact.mime.clone())
+            let duration_ms = measure_duration(bytes, kind.clone())
                 .await
                 .ok_or(Code::InputUnavailable)?;
-            Ok((artifact, duration_ms))
+            let sent_as = (kind != artifact.mime).then_some(kind);
+            Ok((artifact, sent_as, duration_ms))
         };
         let hints = async { Ok(self.spelling_hints(&owner.agent, engine).await) };
-        let ((artifact, duration_ms), bias) = tokio::select! {
+        let ((artifact, sent_as, duration_ms), bias) = tokio::select! {
             biased;
             _ = cancelled.wait() => return Err(Code::ArtifactUnavailable.into()),
             result = timeout_at(deadline, async { tokio::try_join!(read, hints) }) => {
@@ -121,6 +129,7 @@ impl MediaTools {
         }
         let input = Input {
             artifact,
+            sent_as,
             duration_ms,
             language,
             bias,
@@ -175,7 +184,7 @@ impl MediaTools {
         };
         let duration = timeout(
             READ_BOUND,
-            measure_duration(bytes.clone(), input.artifact.mime.clone()),
+            measure_duration(bytes.clone(), input.media_facts().mime),
         )
         .await;
         if duration.ok().flatten() != Some(input.duration_ms()) {
@@ -232,6 +241,19 @@ fn arguments<'a>(args: &'a Value, engine: &Engine) -> Result<(&'a str, Option<St
 
 /// Names the kinds that would work, so that the Fonso can convert the file or
 /// choose another model.
+/// The name under which this engine takes a file of this kind, if it does.
+fn engine_kind(engine: &Engine, mime: &str) -> Option<String> {
+    let takes = |name: &str| engine.formats.iter().any(|own| mime_matches(own, name));
+    if takes(mime) {
+        return Some(mime.to_owned());
+    }
+    let same = SAME_KIND
+        .iter()
+        .find(|names| names.iter().any(|name| name.eq_ignore_ascii_case(mime)))?;
+    let name = same.iter().find(|name| takes(name))?;
+    Some((*name).to_owned())
+}
+
 fn wrong_kind_of_file(engine: &Engine) -> ErrorBody {
     let kinds = engine.formats.join(", ");
     ErrorBody::new(
@@ -285,4 +307,28 @@ fn minutes(ms: u64) -> String {
 
 fn read_cap(engine: &Engine) -> u64 {
     engine.max_input_bytes.unwrap_or(TRANSCRIBE_READ_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_reaches_an_engine_that_calls_its_kind_by_another_name() {
+        let google =
+            crate::budget::engine_row(&Kind::Transcribe, "google", "gemini-3.5-transcribe")
+                .unwrap();
+        let openai =
+            crate::budget::engine_row(&Kind::Transcribe, "openai", "gpt-transcribe").unwrap();
+        for (row, mime, sent) in [
+            (google, "audio/mp4", Some("audio/m4a")),
+            (google, "audio/ogg", Some("audio/ogg")),
+            (google, "video/mp4", None),
+            (openai, "audio/mp4", Some("audio/mp4")),
+            (openai, "audio/x-m4a", Some("audio/mp4")),
+            (openai, "audio/ogg", None),
+        ] {
+            assert_eq!(engine_kind(&row.engine, mime).as_deref(), sent, "{mime}");
+        }
+    }
 }
