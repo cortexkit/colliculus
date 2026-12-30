@@ -137,8 +137,10 @@ impl EngineReport {
 
 #[async_trait]
 pub trait Engine: Send + Sync {
-    async fn decoded_duration_ms(&self, _request: &EngineRequest) -> Result<u64, Refusal> {
-        Err(not_implemented("engine.decode"))
+    /// How long the job's recording plays. The job lane has measured it already, and it
+    /// is 0 for a job without a recording.
+    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
+        Ok(request.decoded_duration_ms)
     }
     /// How long the whole job may take, from sending it to having its result, if this
     /// adapter knows better than the general setting. It never stops by itself.

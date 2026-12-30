@@ -36,10 +36,6 @@ impl Speechmatics {
 
 #[async_trait]
 impl Engine for Speechmatics {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
         Some(polled::transcription_limit(request.decoded_duration_ms))
     }

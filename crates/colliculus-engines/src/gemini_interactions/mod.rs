@@ -295,10 +295,6 @@ impl GeminiInteractions {
 
 #[async_trait]
 impl Engine for GeminiInteractions {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
         matches!(request.request.input, JobInput::Video(_)).then_some(polled::VIDEO_LIMIT)
     }

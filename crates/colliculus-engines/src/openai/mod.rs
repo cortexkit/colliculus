@@ -79,10 +79,6 @@ impl Default for OpenAi {
 
 #[async_trait]
 impl Engine for OpenAi {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         if matches!(
             request.request.input,

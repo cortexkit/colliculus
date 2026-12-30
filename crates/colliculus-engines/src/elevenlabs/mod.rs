@@ -44,10 +44,6 @@ impl Elevenlabs {
 
 #[async_trait]
 impl Engine for Elevenlabs {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         let JobInput::Synthesize(input) = &request.request.input else {
             return Err(invalid("input"));

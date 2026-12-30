@@ -103,10 +103,6 @@ fn wan(input: &VideoInput) -> Result<Value, Refusal> {
 
 #[async_trait]
 impl Engine for Replicate {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
         Some(polled::VIDEO_LIMIT)
     }

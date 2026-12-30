@@ -885,6 +885,20 @@ async fn an_adapter_sees_media_types_as_its_row_spells_them() {
     assert_eq!(input["references"][0]["mime"], "image/png");
 }
 
+/// Every attempt asks this before it sends anything, also for an image or a video.
+#[tokio::test]
+async fn every_row_can_say_how_long_a_job_without_a_recording_plays() {
+    let mut request = crate::openai::tests::request("https://example.com", "fixture", &[]);
+    request.decoded_duration_ms = 0;
+    for row in compiled_rows().unwrap() {
+        let measured = row
+            .adapter(Duration::from_secs(5))
+            .decoded_duration_ms(&request)
+            .await;
+        assert_eq!(measured.ok(), Some(0), "{:?}", row.key());
+    }
+}
+
 #[tokio::test]
 async fn a_type_in_another_spelling_reaches_the_vendor_from_the_compiled_rows() {
     use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};

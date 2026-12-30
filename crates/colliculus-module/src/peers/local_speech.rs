@@ -513,10 +513,6 @@ struct LocalEngine {
 
 #[async_trait]
 impl Engine for LocalEngine {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
         let recording = Duration::from_millis(request.decoded_duration_ms);
         let usual = Duration::from_secs(60) + 5 * recording;

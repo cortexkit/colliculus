@@ -34,10 +34,6 @@ impl Bria {
 
 #[async_trait]
 impl Engine for Bria {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
         Some(polled::IMAGE_LIMIT)
     }

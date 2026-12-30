@@ -79,10 +79,6 @@ impl Fal {
 
 #[async_trait]
 impl Engine for Fal {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
         match request.request.input {
             JobInput::Image(_) => Some(polled::IMAGE_LIMIT),

@@ -57,10 +57,6 @@ impl Inworld {
 
 #[async_trait]
 impl Engine for Inworld {
-    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
-        Ok(request.decoded_duration_ms)
-    }
-
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         let input = inline_speech::synthesize_input(&request.request.input, VOICES)?;
         if request.request.model != MODEL {
