@@ -4,7 +4,7 @@ use std::{
 };
 
 use cortexkit_role_media::{
-    errors::{Failure, RefusalClass},
+    errors::{Failure, Refusal, RefusalClass},
     jobs::{CancelRequest, JobStatus},
 };
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
@@ -274,7 +274,7 @@ impl RunLane {
                 let Some((id, status)) = self
                     .jobs
                     .lookup_tool_job(pos.client_job_id)
-                    .map_err(|_| Code::TaskUnavailable)?
+                    .map_err(|error| Code::from_local_store(&error))?
                 else {
                     return Ok(Child::Unsubmitted);
                 };
@@ -309,10 +309,14 @@ impl RunLane {
 }
 
 impl MediaTools {
-    pub(in crate::service) async fn recover(&self) -> Result<(), Code> {
+    pub(in crate::service) async fn recover(&self) -> Result<(), Refusal> {
         let now = self.clock.now_ms();
-        let mut rows = self.tasks.all()?;
-        if let Some(void) = self.tasks.unfinished_is_void()? {
+        let mut rows = self.tasks.all().map_err(Code::startup_refusal)?;
+        if let Some(void) = self
+            .tasks
+            .unfinished_is_void()
+            .map_err(Code::startup_refusal)?
+        {
             // A failure here fails the start: nothing may go on as if it were new.
             // A task that was already stopped sends nothing, and its cancellation wins.
             // One that its agent was never told about sends nothing either. It is cleaned
@@ -325,7 +329,9 @@ impl MediaTools {
                     && !task.run.gone
             }) {
                 let _gate = self.gates.lock(&task.id).await;
-                self.interrupt(task, void).await?;
+                self.interrupt(task, void)
+                    .await
+                    .map_err(Code::startup_refusal)?;
             }
         }
         let need_sync = rows.iter().any(|task| task.open_attempted);
@@ -340,15 +346,18 @@ impl MediaTools {
             }
         }
         if let Some(lane) = &self.lane {
-            let ended = lane.jobs.end_unowned_tool_jobs().await;
-            ended.map_err(|_| Code::TaskUnavailable)?;
+            lane.jobs
+                .end_unowned_tool_jobs()
+                .await
+                .map_err(|error| Code::from_local_store(&error).startup_refusal())?;
         }
         if self.lane.is_some() && need_sync {
-            self.sync_recovered().await?;
+            self.sync_recovered().await.map_err(Code::startup_refusal)?;
         }
         for mut task in self
             .tasks
-            .all()?
+            .all()
+            .map_err(Code::startup_refusal)?
             .into_iter()
             .filter(|task| !task.status.visible() && due_ms(task).is_some_and(|due| due <= now))
         {

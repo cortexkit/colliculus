@@ -229,6 +229,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 
 ## Troubleshooting
 
+- If Voice and Media says its database is damaged, voice messages, calls and media won't work. Run `ck doctor` to see what to do.
 - `ck doctor` checks Voice and Media's store on disk without changing it. If it says that the store is in use, that's normal while Voice and Media runs. To check it anyway, run `ck module stop colliculus`, then `ck doctor --full`, then `ck module start colliculus`. If the check reports an interrupted write, Voice and Media will undo the write the next time it starts.
   - **"Can't read its store" or "Failed its integrity check" (with `--full`):** stop Voice and Media with `ck module stop colliculus`, rename `media.sqlite` in its data folder and keep the old file. Then run `ck module start colliculus`. It begins with an empty store: you lose access to the jobs that were waiting, results from the last 24 hours that no app has fetched, and costs that Spending Tracker hasn't read yet.
   - **"This store was written by a newer version of Voice and Media":** the installed version is older than the one that ran last. It doesn't start and changes nothing in the store. There are two ways on:

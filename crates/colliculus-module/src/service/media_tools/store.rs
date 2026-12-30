@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
 
 use super::{admission::Subject, codes::Code, restart, start_image, transcribe, MediaKind};
+use crate::service::lifecycle::DATABASE_DAMAGED;
 
 pub(in crate::service) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -403,11 +404,14 @@ impl JobReaders for UnfinishedTasks {
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()
             })
-            .map_err(|_| {
-                Refusal::new(
-                    "task_store_unavailable".into(),
-                    "media task store unavailable".into(),
-                    RefusalDetail::new(RefusalClass::Transient),
+            .map_err(|error| {
+                sqlite_refusal(
+                    Refusal::new(
+                        "task_store_unavailable".into(),
+                        "media task store unavailable".into(),
+                        RefusalDetail::new(RefusalClass::Transient),
+                    ),
+                    &error,
                 )
             })?;
         // This version never runs a task whose record it can't read.
@@ -459,6 +463,7 @@ fn store_error(error: rusqlite::Error) -> Code {
         .and_then(Value::as_str)
     {
         Some("disk_full") => Code::DiskFull,
+        Some(DATABASE_DAMAGED) => Code::StoreDamaged,
         _ => Code::TaskUnavailable,
     }
 }

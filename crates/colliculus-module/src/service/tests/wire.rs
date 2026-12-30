@@ -1765,7 +1765,14 @@ async fn supervised_child() {
     let Ok(mode) = std::env::var("COLLICULUS_SERVICE_CHILD") else {
         return;
     };
-    if matches!(mode.as_str(), "real" | "real-no-gate" | "real-broken-store") {
+    if matches!(
+        mode.as_str(),
+        "real"
+            | "real-no-gate"
+            | "real-broken-store"
+            | "real-newer-store"
+            | "real-inaccessible-store"
+    ) {
         use colliculus_core::clock::{Clock, SystemClock};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1777,6 +1784,10 @@ async fn supervised_child() {
             ),
             "real-broken-store" => {
                 assert_eq!(result.unwrap_err().code, "job_store_unavailable");
+            }
+            "real-newer-store" => assert!(result.unwrap_err().message.contains("newer")),
+            "real-inaccessible-store" => {
+                assert_eq!(result.unwrap_err().message, "data directory unavailable");
             }
             _ => result.unwrap(),
         }
@@ -2245,6 +2256,362 @@ async fn supervised_startup_ends_with_the_error_when_recovery_fails() {
     // The child checks the error itself and then exits successfully.
     let status = timeout(Duration::from_secs(30), child.wait()).await;
     assert!(status.expect("the module must stop").unwrap().success());
+}
+
+const DAMAGED_HEALTH_SUMMARY: &str = "Voice messages, calls and media don't work, because the database of Voice and Media is damaged. Run `ck doctor`.";
+
+fn store_fixture(daemon: &Daemon) -> PathBuf {
+    let path = daemon
+        .directory
+        .path()
+        .join("data/cortexkit/colliculus/media.sqlite");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
+fn migrated_store(path: &std::path::Path) -> colliculus_core::store::Store {
+    let mut store = colliculus_core::store::Store::open(path).unwrap();
+    super::super::migrate(&mut store).unwrap();
+    store
+}
+
+fn page_offset(connection: &rusqlite::Connection, table: &str) -> usize {
+    let page: u32 = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let size: u32 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    assert!(page > 1, "the fixture must damage just the named table");
+    usize::try_from(u64::from(page - 1) * u64::from(size)).unwrap()
+}
+
+fn break_page(path: &std::path::Path, at: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[at] = 0xff; // This is not a valid SQLite b-tree page type.
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn store_files(path: &std::path::Path) -> Vec<Option<Vec<u8>>> {
+    [
+        "media.sqlite",
+        "media.sqlite-wal",
+        "media.sqlite-shm",
+        "media.sqlite-journal",
+        "media.sqlite.usage-high-water",
+        "media.sqlite.limits",
+    ]
+    .into_iter()
+    .map(|name| match std::fs::read(path.with_file_name(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("could not read {name}: {error}"),
+    })
+    .collect()
+}
+
+async fn register_store_fixture(daemon: &Daemon, initially_not_ready: bool) -> TcpStream {
+    let (mut module, _) = daemon.accept().await;
+    let hello = read_frame(&mut module).await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let body: Value = serde_json::from_slice(&hello.body).unwrap();
+    assert_eq!(
+        body["manifest"]["role_declarations"]["media-provider/v1"]["engines"],
+        json!([])
+    );
+    assert_eq!(
+        body["manifest"]["ready"],
+        if initially_not_ready {
+            json!(false)
+        } else {
+            Value::Null
+        }
+    );
+    write_frame(
+        &mut module,
+        FrameType::HelloAck,
+        0,
+        hello.header.corr,
+        json!({
+            "negotiated_ver":subc_protocol::PROTOCOL_VERSION,
+            "subc_ops":["catalog.update", "catalog.update_role_declarations"],
+            "subc_capabilities":["config.gate"],
+        }),
+    )
+    .await;
+    accept_declaration(&mut module).await;
+    let get = settings_request(&mut module, "config.get").await;
+    answer_settings(&mut module, get, json!({})).await;
+    module
+}
+
+async fn assert_damaged_health_and_bind(module: &mut TcpStream) {
+    let report = health(module).await;
+    assert_eq!(report["status"], "failing");
+    assert_eq!(report["summary"], DAMAGED_HEALTH_SUMMARY);
+    assert!(report.get("detail").is_none());
+    assert_eq!(report["causes"][0]["code"], "database_damaged");
+    assert_eq!(report["causes"][0]["module"], "cortexkit-store");
+    let bind = bind_reply(module).await;
+    assert_eq!(bind.header.ty, FrameType::Error);
+    let refusal: Value = serde_json::from_slice(&bind.body).unwrap();
+    assert_eq!(refusal["code"], "not_ready");
+    assert_eq!(refusal["message"], DAMAGED_HEALTH_SUMMARY);
+}
+
+async fn stop_store_fixture(module: &mut TcpStream, child: &mut Child) {
+    assert!(child.try_wait().unwrap().is_none());
+    write_bytes(module, FrameType::Goodbye, 0, 0, false, Vec::new()).await;
+    exit_success(child).await;
+}
+
+async fn damaged_before_registration(
+    make_damaged: impl FnOnce(&std::path::Path),
+    code: rusqlite::ErrorCode,
+    during_migration: bool,
+) {
+    let daemon = Daemon::new().await;
+    let path = store_fixture(&daemon);
+    make_damaged(&path);
+    std::fs::write(
+        path.with_file_name("media.sqlite.usage-high-water"),
+        b"invented high-water mark",
+    )
+    .unwrap();
+    std::fs::write(
+        path.with_file_name("media.sqlite.limits"),
+        b"invented limits",
+    )
+    .unwrap();
+    let before = store_files(&path);
+    let error = if during_migration {
+        let mut store = colliculus_core::store::Store::open(&path).unwrap();
+        let Err(colliculus_core::store::UpgradeError::Store(error)) =
+            super::super::migrate(&mut store)
+        else {
+            panic!("the fixture must fail during migration");
+        };
+        error
+    } else {
+        let Err(error) = colliculus_core::store::Store::open(&path) else {
+            panic!("the fixture must fail during Store::open");
+        };
+        error
+    };
+    assert_eq!(error.sqlite_error_code(), Some(code));
+    assert_eq!(store_files(&path), before);
+
+    let mut child = daemon.spawn("real").await;
+    let mut module = register_store_fixture(&daemon, true).await;
+    assert_damaged_health_and_bind(&mut module).await;
+
+    // A settings change cannot restart recovery or take the module out of failing health.
+    announce_changed_settings(&mut module).await;
+    let get = settings_request(&mut module, "config.get").await;
+    answer_settings(&mut module, get, json!({"realtime_concurrency":9})).await;
+    assert_damaged_health_and_bind(&mut module).await;
+    assert_eq!(store_files(&path), before);
+    stop_store_fixture(&mut module, &mut child).await;
+    assert_eq!(store_files(&path), before);
+}
+
+#[tokio::test]
+async fn supervised_startup_store_not_a_database_stays_registered() {
+    damaged_before_registration(
+        |path| std::fs::write(path, b"not SQLite".repeat(64)).unwrap(),
+        rusqlite::ErrorCode::NotADatabase,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn supervised_startup_store_with_damaged_schema_stays_registered() {
+    damaged_before_registration(
+        |path| {
+            drop(migrated_store(path));
+            break_page(path, 100); // The schema b-tree begins after the file header.
+        },
+        rusqlite::ErrorCode::DatabaseCorrupt,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn supervised_startup_store_damage_in_migration_stays_registered() {
+    damaged_before_registration(
+        |path| {
+            let mut store = colliculus_core::store::Store::open(path).unwrap();
+            let earlier: Vec<_> = super::super::store_migrations()
+                .filter(|step| !(step.module == "media_tasks" && step.version == 2))
+                .collect();
+            store.upgrade(&earlier).unwrap();
+            let at = page_offset(store.connection(), "usage_feed_identity");
+            drop(store);
+            break_page(path, at);
+        },
+        rusqlite::ErrorCode::DatabaseCorrupt,
+        true,
+    )
+    .await;
+}
+
+async fn damaged_after_registration(table: &str, bootstrapped: bool) {
+    let daemon = Daemon::new().await;
+    let path = store_fixture(&daemon);
+    let store = migrated_store(&path);
+    let at = page_offset(store.connection(), table);
+    drop(store);
+    break_page(&path, at);
+    let mut store = colliculus_core::store::Store::open(&path).unwrap();
+    super::super::migrate(&mut store).unwrap();
+    drop(store);
+    std::fs::write(
+        path.with_file_name("media.sqlite.usage-high-water"),
+        b"invented high-water mark",
+    )
+    .unwrap();
+    std::fs::write(
+        path.with_file_name("media.sqlite.limits"),
+        b"invented limits",
+    )
+    .unwrap();
+    let before = store_files(&path);
+
+    let mut child = daemon.spawn("real").await;
+    let mut module = register_store_fixture(&daemon, false).await;
+    let _consumer = accept_without_vault(&daemon).await;
+    let update = read_frame(&mut module).await;
+    let body: Value = serde_json::from_slice(&update.body).unwrap();
+    assert_eq!(body["op"], "catalog.update");
+    assert_eq!(body["ready"], false);
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        update.header.corr,
+        json!({"op":"catalog.update"}),
+    )
+    .await;
+    if bootstrapped {
+        let update = read_frame(&mut module).await;
+        let body: Value = serde_json::from_slice(&update.body).unwrap();
+        assert_eq!(body["op"], "catalog.update_role_declarations");
+        assert_eq!(
+            body["role_declarations"]["media-provider/v1"]["engines"],
+            json!([])
+        );
+        write_frame(
+            &mut module,
+            FrameType::Response,
+            0,
+            update.header.corr,
+            json!({"op":"catalog.update_role_declarations"}),
+        )
+        .await;
+    }
+    assert_damaged_health_and_bind(&mut module).await;
+    stop_store_fixture(&mut module, &mut child).await;
+    let after = store_files(&path);
+    assert_eq!(after[0].as_ref().unwrap()[at], 0xff);
+    // Earlier startup steps can already have committed changes to the store.
+    assert_eq!(after[1..], before[1..]);
+}
+
+#[tokio::test]
+async fn supervised_startup_store_damage_in_bootstrap_stays_registered() {
+    damaged_after_registration("engine_trials", false).await;
+}
+
+#[tokio::test]
+async fn supervised_startup_store_damage_in_assembly_stays_registered() {
+    damaged_after_registration("media_tasks", true).await;
+}
+
+#[tokio::test]
+async fn supervised_startup_store_damage_in_recovery_stays_registered() {
+    damaged_after_registration("usage_feed_identity", true).await;
+}
+
+#[tokio::test]
+async fn supervised_startup_store_with_unread_startup_page_damage_still_starts() {
+    let daemon = Daemon::new().await;
+    let path = store_fixture(&daemon);
+    let store = migrated_store(&path);
+    store
+        .connection()
+        .execute_batch("CREATE TABLE fixture_unused (data TEXT);")
+        .unwrap();
+    let at = page_offset(store.connection(), "fixture_unused");
+    drop(store);
+    break_page(&path, at);
+
+    let mut child = daemon.spawn("real").await;
+    let mut module = register_store_fixture(&daemon, false).await;
+    let _consumer = accept_without_vault(&daemon).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let report = health(&mut module).await;
+            if report["summary"] != "Starting up" {
+                assert_ne!(report["status"], "failing");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bind_reply(&mut module).await.header.ty, FrameType::Response);
+    stop_store_fixture(&mut module, &mut child).await;
+    assert_eq!(std::fs::read(path).unwrap()[at], 0xff);
+}
+
+async fn startup_rejected_before_registration(daemon: &Daemon, mode: &str) {
+    let mut child = daemon.spawn(mode).await;
+    tokio::select! {
+        result = daemon.listener.accept() => panic!("a store that prevents startup connected: {result:?}"),
+        status = child.wait() => assert!(status.unwrap().success(), "the child checks the expected startup error"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the child did not exit"),
+    }
+}
+
+#[tokio::test]
+async fn supervised_startup_store_written_by_a_newer_version_prevents_registration() {
+    let daemon = Daemon::new().await;
+    let path = store_fixture(&daemon);
+    let store = migrated_store(&path);
+    store
+        .connection()
+        .execute_batch("INSERT INTO colliculus_migrations VALUES ('future', 1);")
+        .unwrap();
+    drop(store);
+    let before = store_files(&path);
+    startup_rejected_before_registration(&daemon, "real-newer-store").await;
+    assert_eq!(store_files(&path), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervised_startup_store_without_access_rights_prevents_registration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let daemon = Daemon::new().await;
+    let path = store_fixture(&daemon);
+    drop(migrated_store(&path));
+    let before = store_files(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged runner can open the file regardless of its permission bits.
+    if let Err(error) = std::fs::OpenOptions::new().append(true).open(&path) {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        startup_rejected_before_registration(&daemon, "real-inaccessible-store").await;
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(store_files(&path), before);
 }
 
 #[cfg(unix)]

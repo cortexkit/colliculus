@@ -5,7 +5,7 @@ use async_trait::async_trait;
 pub use colliculus_core::catalog::{CatalogAnswer, CatalogEntry, CatalogRecord, CatalogValue};
 use colliculus_core::{
     catalog,
-    store::Store,
+    store::{sqlite_refusal, Store},
     usage::trials::{self, Trial},
 };
 use colliculus_engines::{
@@ -24,7 +24,10 @@ use fusiform_protocol::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use subc_client_rs::{CallOptions, SubcConsumer};
@@ -59,6 +62,27 @@ pub enum CatalogError {
     Outdated,
     #[error("catalog trust could not be checked")]
     TrustUnknown,
+}
+
+/// Startup needs to tell a damaged database from an unavailable catalog.
+pub(crate) enum CatalogReadError {
+    Catalog(CatalogError),
+    Sqlite(rusqlite::Error),
+}
+
+impl From<CatalogError> for CatalogReadError {
+    fn from(error: CatalogError) -> Self {
+        Self::Catalog(error)
+    }
+}
+
+impl CatalogReadError {
+    pub(crate) fn into_refusal(self, refusal: Refusal) -> Refusal {
+        match self {
+            Self::Sqlite(error) => sqlite_refusal(refusal, &error),
+            Self::Catalog(_) => refusal,
+        }
+    }
 }
 
 /// The refusal reason for data that a compromised catalog may have changed.
@@ -387,6 +411,7 @@ impl Refresh {
 #[derive(Clone)]
 pub struct CatalogService {
     store: Arc<Mutex<Store>>,
+    store_updates_stopped: Arc<AtomicBool>,
     source: Arc<dyn CatalogSource>,
     reads: Arc<Mutex<ReadSlots>>,
     changed: watch::Sender<u64>,
@@ -411,6 +436,7 @@ impl CatalogService {
         Self {
             switched_off,
             store,
+            store_updates_stopped: Arc::default(),
             source,
             reads: Arc::default(),
             changed: watch::channel(0).0,
@@ -433,12 +459,12 @@ impl CatalogService {
 
     /// What this computer has learned about each engine by using it, by provider and
     /// model. An engine that isn't in here was never tried.
-    pub fn trials(&self) -> Result<HashMap<(String, String), Trial>, CatalogError> {
+    pub(crate) fn trials(&self) -> Result<HashMap<(String, String), Trial>, CatalogReadError> {
         let store = self
             .store
             .lock()
             .map_err(|_| CatalogError::StoreUnavailable)?;
-        trials::all(store.connection()).map_err(|_| CatalogError::StoreUnavailable)
+        trials::all(store.connection()).map_err(CatalogReadError::Sqlite)
     }
 
     /// Signalled when [`Self::trials`] has a newly switched-off engine.
@@ -458,19 +484,31 @@ impl CatalogService {
         provider: &str,
         model: &str,
     ) -> Result<Option<CatalogRecord>, CatalogError> {
+        self.record_with_diagnosis(provider, model)
+            .map_err(|error| match error {
+                CatalogReadError::Catalog(error) => error,
+                CatalogReadError::Sqlite(_) => CatalogError::StoreUnavailable,
+            })
+    }
+
+    pub(crate) fn record_with_diagnosis(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<CatalogRecord>, CatalogReadError> {
         let check = self.trust();
         if check.is_withdrawn() {
-            return Err(CatalogError::Withdrawn);
+            return Err(CatalogError::Withdrawn.into());
         }
         if check == TrustCheck::Unknown {
-            return Err(CatalogError::TrustUnknown);
+            return Err(CatalogError::TrustUnknown.into());
         }
         let record = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| CatalogError::StoreUnavailable)?;
-            catalog::record(&store, provider, model).map_err(|_| CatalogError::StoreUnavailable)?
+            catalog::record(&store, provider, model).map_err(CatalogReadError::Sqlite)?
         };
         if let Some(record) = &record {
             let permitted = check.permits(record.trust_id.as_deref());
@@ -545,10 +583,18 @@ impl CatalogService {
 
     fn save_trust(&self) {
         self.trust.save(|seen| {
-            self.store
-                .lock()
-                .is_ok_and(|store| catalog::set_trust_seen(&store, seen).is_ok())
+            self.store.lock().is_ok_and(|store| {
+                !self.store_updates_stopped.load(Ordering::Relaxed)
+                    && catalog::set_trust_seen(&store, seen).is_ok()
+            })
         });
+    }
+
+    /// Reads already sent can still finish, but their replies must not write
+    /// to a store that startup has found to be damaged.
+    pub(crate) fn stop_store_updates(&self) {
+        let _store = self.store.lock();
+        self.store_updates_stopped.store(true, Ordering::Relaxed);
     }
 
     /// Spawn independently of the waiter so cancelling a caller cannot strand a read.
@@ -629,6 +675,9 @@ impl CatalogService {
             .store
             .lock()
             .map_err(|_| CatalogError::StoreUnavailable)?;
+        if self.store_updates_stopped.load(Ordering::Relaxed) {
+            return Err(CatalogError::StoreUnavailable);
+        }
         // Look at the file once more under the store lock, so an answer from a
         // period that has just ended can't replace a newer one.
         let permitted = self

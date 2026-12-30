@@ -125,6 +125,14 @@ pub(crate) fn for_failure(failure: &Failure, context: Context<'_>) -> Option<Cau
     })
 }
 
+pub(crate) fn damaged_store() -> Option<Causes> {
+    Some(
+        cortexkit_store::StoreError::Damaged(String::new())
+            .cause(&LIST.owner)
+            .into(),
+    )
+}
+
 pub(crate) fn for_health<'a>(
     starting: bool,
     bus_unreachable: bool,

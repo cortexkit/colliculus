@@ -280,7 +280,7 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
     Ok(vec![with_recovery(finding(
         "store.unreadable",
         Severity::Error,
-        "Voice and Media can't read its store, so it won't start.",
+        "Voice and Media can't read its store, so voice messages, calls and media won't work.",
         vec![path_evidence("store_path", path)?],
     )?)?])
 }

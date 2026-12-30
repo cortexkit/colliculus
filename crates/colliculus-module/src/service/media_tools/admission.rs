@@ -281,8 +281,9 @@ impl MediaTools {
         consumer: Arc<subc_client_rs::SubcConsumer>,
         handle: subc_client_rs::ModuleHandle,
         lane: RunLane,
-    ) -> Result<Self, Code> {
-        let mut tools = Self::new(inputs, Arc::new(DaemonPeers(consumer, handle)))?;
+    ) -> Result<Self, cortexkit_role_media::errors::Refusal> {
+        let mut tools = Self::new(inputs, Arc::new(DaemonPeers(consumer, handle)))
+            .map_err(Code::startup_refusal)?;
         tools.lane = Some(lane);
         Ok(tools)
     }

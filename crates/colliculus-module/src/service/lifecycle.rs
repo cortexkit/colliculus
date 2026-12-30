@@ -12,7 +12,7 @@ use crate::{
 use async_trait::async_trait;
 use colliculus_core::{
     clock::{Clock, SystemClock},
-    store::{Store, UpgradeError},
+    store::{sqlite_refusal, Store, UpgradeError},
     usage::trials,
 };
 use colliculus_engines::rows::{compiled_rows, EngineRow};
@@ -144,17 +144,17 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         tracing::warn!(kind = ?error.kind(), "could not write the backup catalog");
     }
     trials::set_commit(crate::version::BUILD_GIT_SHA);
-    let mut store = Store::open(&path).map_err(|_| internal_error("store unavailable"))?;
-    migrate(&mut store).map_err(|error| match error {
-        UpgradeError::Newer(newer) => internal_error(&newer.to_string()),
-        UpgradeError::Store(_) => internal_error("store migration failed"),
-    })?;
+    let store = match open_store(&path) {
+        Ok(store) => Some(store),
+        Err(error) if database_damaged(&error) => None,
+        Err(error) => return Err(error),
+    };
     // Which engines can run depends on the vault's keys and on prices, and both can
     // be read only after registration: until then the daemon can't tell whose
     // connection asks. So registration names no engine, and they are declared as
     // soon as they are known. The settings arrive later as well, so the default
     // call model stands in for the chosen one.
-    let manifest = manifest_for(
+    let mut manifest = manifest_for(
         &EngineCatalog::from_engines(Vec::new()),
         super::IMAGE_TOOLS_ENABLED,
         config::DEFAULT_CALL_MODEL,
@@ -163,20 +163,48 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
     let module = ManagedHandler::new(config_home, module_id);
-    let launch = Launch {
+    let launch = store.map(|store| Launch {
         connection,
         options,
         bus: Arc::new(crate::peers::bus::BusSession::starting_at(started_ms)),
         store: Arc::new(Mutex::new(store)),
         database: path,
         rows,
-    };
+    });
+    if launch.is_none() {
+        manifest.ready = Some(false);
+        module.0.mark_damaged();
+    }
     let result = serve_managed(manifest, module.clone(), launch).await;
     let boot = module.0.boot.borrow().clone();
     if let Some(boot) = boot {
         boot.consumer.close().await;
     }
     result
+}
+
+fn open_store(path: &std::path::Path) -> Result<Store, Refusal> {
+    let mut store = Store::open(path)
+        .map_err(|error| sqlite_refusal(internal_error("store unavailable"), &error))?;
+    migrate(&mut store).map_err(|error| match error {
+        UpgradeError::Newer(newer) => internal_error(&newer.to_string()),
+        UpgradeError::Store(error) => {
+            sqlite_refusal(internal_error("store migration failed"), &error)
+        }
+    })?;
+    Ok(store)
+}
+
+pub(super) const DATABASE_DAMAGED: &str = "database_damaged";
+const DAMAGED_SUMMARY: &str = "Voice messages, calls and media don't work, because the database of Voice and Media is damaged. Run `ck doctor`.";
+
+pub(super) fn database_damaged(error: &Refusal) -> bool {
+    error
+        .detail
+        .members
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        == Some(DATABASE_DAMAGED)
 }
 
 /// What is ready before the module registers.
@@ -270,8 +298,14 @@ impl Bootstrap {
             .with_local_speech(local_speech.clone()),
         );
         sets.set_module_handle(handle.clone());
-        sets.initialize().await?;
-        let declared = sets.declare().await?;
+        let declared = async {
+            sets.initialize().await?;
+            sets.declare().await
+        }
+        .await;
+        if declared.as_ref().is_err_and(database_damaged) {
+            catalog.stop_store_updates();
+        }
         Ok(Self {
             handle,
             consumer,
@@ -285,7 +319,7 @@ impl Bootstrap {
             catalog,
             sets,
             local_speech,
-            declared,
+            declared: declared?,
             publisher,
         })
     }
@@ -428,8 +462,7 @@ impl Bootstrap {
                         media_jobs,
                         media_objects,
                     ),
-                )
-                .map_err(|code| internal_error(code.message()))?
+                )?
                 .with_engine_sets(sets.clone()),
             ))
         } else {
@@ -473,6 +506,8 @@ enum Start {
     Recovery,
     /// The services could not be built or recovered.
     Failed(Refusal),
+    /// Only a new process may try opening or recovering the store again.
+    Damaged,
 }
 
 struct Registration {
@@ -481,27 +516,71 @@ struct Registration {
     module_id: String,
     boot: watch::Sender<Option<Arc<Bootstrap>>>,
     start: watch::Sender<Start>,
-    applied: Applied<Running>,
+    applied: Applied<Option<Running>>,
 }
 
 impl Registration {
-    /// Waits for the connections to the other modules. If they can't be made, this
-    /// never returns: the module stops then, and the SDK drops whoever waits here.
-    async fn boot(&self) -> Arc<Bootstrap> {
-        let mut boot = self.boot.subscribe();
-        let ready = boot.wait_for(Option::is_some).await;
-        let ready = ready.expect("the sender belongs to this registration");
-        ready.clone().expect("waited until it was there")
+    fn update_start(&self, update: impl FnOnce(&mut Start)) {
+        self.start.send_if_modified(|start| {
+            if matches!(start, Start::Damaged) {
+                return false;
+            }
+            update(start);
+            true
+        });
     }
 
-    async fn run(&self, config: Config) -> Result<Running, Refusal> {
-        let boot = self.boot().await;
-        let running = boot.assemble(config)?;
-        running
+    fn mark_damaged(&self) {
+        self.update_start(|start| {
+            tracing::error!(
+                code = DATABASE_DAMAGED,
+                "Voice and Media cannot use its damaged database"
+            );
+            *start = Start::Damaged;
+        });
+    }
+
+    fn is_damaged(&self) -> bool {
+        matches!(*self.start.borrow(), Start::Damaged)
+    }
+
+    fn running(&self) -> Option<&Running> {
+        self.applied.get().and_then(Option::as_ref)
+    }
+
+    /// Waits for bootstrap unless store damage prevents it from finishing.
+    async fn boot(&self) -> Option<Arc<Bootstrap>> {
+        let mut boot = self.boot.subscribe();
+        let mut start = self.start.subscribe();
+        tokio::select! {
+            _ = start.wait_for(|start| matches!(start, Start::Damaged)) => None,
+            ready = boot.wait_for(Option::is_some) => ready.expect("registration owns the sender").clone(),
+        }
+    }
+
+    async fn run(&self, config: Config) -> Result<Option<Running>, Refusal> {
+        let Some(boot) = self.boot().await else {
+            return Ok(None);
+        };
+        let running = match boot.assemble(config) {
+            Ok(running) => running,
+            Err(error) => {
+                if database_damaged(&error) {
+                    boot.catalog.stop_store_updates();
+                }
+                return Err(error);
+            }
+        };
+        let recovered = running
             .handler
             .recover_managed(boot.handle.clone(), &boot.publisher, &boot.declared)
-            .await?;
-        Ok(running)
+            .await;
+        if recovered.as_ref().is_err_and(database_damaged) {
+            boot.catalog.stop_store_updates();
+            running.handler.abort_realtime_recovery().await;
+        }
+        recovered?;
+        Ok(Some(running))
     }
 }
 
@@ -537,7 +616,7 @@ impl ManagedHandler {
                     ));
                 }
                 Start::Unanswered { .. } | Start::Refused(_) => true,
-                Start::Asked | Start::Settings(_) | Start::Recovery => false,
+                Start::Asked | Start::Settings(_) | Start::Recovery | Start::Damaged => false,
             };
             let ask_again = async {
                 if ask {
@@ -560,7 +639,7 @@ impl ManagedHandler {
 impl ModuleHandler for ManagedHandler {
     async fn on_draining_notice(&self, notice: subc_client_rs::DrainNotice) {
         if !notice.accepting {
-            if let Some(running) = self.0.applied.get() {
+            if let Some(running) = self.0.running() {
                 running.budget.stop_waits();
             }
         }
@@ -576,29 +655,39 @@ impl ModuleHandler for ManagedHandler {
 
     async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
         let registration = &self.0;
+        if registration.is_damaged() {
+            return Ok(());
+        }
         let config = registration
             .applied
             .apply(view, |config| async move {
-                registration.start.send_replace(Start::Recovery);
+                registration.update_start(|start| *start = Start::Recovery);
                 match registration.run(config).await {
                     Ok(running) => running,
+                    Err(error) if database_damaged(&error) => {
+                        registration.mark_damaged();
+                        None
+                    }
                     Err(error) => {
                         // Nothing is wrong with the settings, so the daemon must not
                         // hear that they failed. The module ends with this error
                         // instead, and that drops the wait here.
-                        registration.start.send_replace(Start::Failed(error));
+                        registration.update_start(|start| *start = Start::Failed(error));
                         std::future::pending().await
                     }
                 }
             })
             .await?;
-        if let Some(running) = registration.applied.get() {
+        if let Some(running) = registration.running() {
             running.local_speech.configure(config.voice_message_model());
         }
         Ok(())
     }
 
     async fn on_config_state(&self, state: ConfigState) {
+        if self.0.is_damaged() {
+            return;
+        }
         let problem = match &state {
             ConfigState::Failed { reasons, .. } => Some(one_line(&reasons.join("; "))),
             ConfigState::ConfigGated { refusal, .. } => Some(one_line(&refusal.message)),
@@ -607,10 +696,14 @@ impl ModuleHandler for ManagedHandler {
         if let Some(problem) = &problem {
             not_applied(state.as_str(), problem);
         }
-        self.0.start.send_replace(Start::Settings(problem));
+        self.0
+            .update_start(|start| *start = Start::Settings(problem));
     }
 
     async fn on_config_error(&self, error: ConfigError) {
+        if self.0.is_damaged() {
+            return;
+        }
         if let ConfigError::Refused(refusal) = &error {
             // Only these two codes are about the text of the settings file.
             let problem = match refusal.code.as_str() {
@@ -624,12 +717,12 @@ impl ModuleHandler for ManagedHandler {
                 _ => None,
             };
             if let Some(problem) = problem {
-                if self.0.applied.get().is_some() {
+                if self.0.running().is_some() {
                     // The module goes on with the settings it started with.
                     not_applied(&refusal.code, &problem);
                     return;
                 }
-                self.0.start.send_modify(|start| {
+                self.0.update_start(|start| {
                     // The same answer comes every few seconds until someone acts.
                     if !matches!(start, Start::Refused(known) if *known == problem) {
                         not_applied(&refusal.code, &problem);
@@ -640,10 +733,10 @@ impl ModuleHandler for ManagedHandler {
             }
         }
         tracing::warn!(%error, "module configuration request failed");
-        if self.0.applied.get().is_some() {
+        if self.0.running().is_some() {
             return;
         }
-        self.0.start.send_modify(|start| {
+        self.0.update_start(|start| {
             let earlier = match start {
                 Start::Unanswered { failures, .. } => *failures,
                 _ => 0,
@@ -656,14 +749,15 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
-        match self.0.applied.get() {
+        match self.0.running() {
             Some(running) => running.handler.on_bind(request).await,
+            None if self.0.is_damaged() => BindDecision::reject("not_ready", DAMAGED_SUMMARY),
             None => BindDecision::reject("not_ready", "startup recovery has not completed"),
         }
     }
 
     async fn on_route_gone(&self, handle: &RouteHandle) {
-        if let Some(running) = self.0.applied.get() {
+        if let Some(running) = self.0.running() {
             running.handler.on_route_gone(handle).await;
         }
     }
@@ -673,7 +767,7 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn health_answer(&self) -> HealthAnswer {
-        if let Some(running) = self.0.applied.get() {
+        if let Some(running) = self.0.running() {
             return running.handler.health_answer().await;
         }
         let starting = super::starting_status(self.0.started.elapsed());
@@ -689,6 +783,7 @@ impl ModuleHandler for ManagedHandler {
                 format!("Waiting for settings: {problem}"),
             ),
             Start::Recovery | Start::Failed(_) => (starting, "Waiting for startup recovery".into()),
+            Start::Damaged => return damaged_health(),
         };
         HealthAnswer::new(HealthReport {
             status,
@@ -700,14 +795,29 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        match self.0.applied.get() {
+        match self.0.running() {
             Some(running) => running.handler.handle(ctx, body).await,
             None => HandlerOutcome::Error {
                 code: "not_ready".into(),
-                message: "startup recovery has not completed".into(),
+                message: if self.0.is_damaged() {
+                    DAMAGED_SUMMARY
+                } else {
+                    "startup recovery has not completed"
+                }
+                .into(),
             },
         }
     }
+}
+
+fn damaged_health() -> HealthAnswer {
+    HealthAnswer::new(HealthReport {
+        status: HealthStatus::Failing,
+        summary: Some(DAMAGED_SUMMARY.into()),
+        detail: None,
+        metrics: None,
+    })
+    .with_causes(crate::causes::damaged_store())
 }
 
 /// `problem` names settings and what is wrong with them, never their values.
@@ -735,7 +845,7 @@ fn connection_failed(error: subc_client_rs::SubcModuleError) -> Refusal {
 async fn serve_managed(
     manifest: subc_protocol::manifest::ModuleManifest,
     module: ManagedHandler,
-    launch: Launch,
+    launch: Option<Launch>,
 ) -> Result<(), Refusal> {
     let _signals = Signals::install().map_err(|_| internal_error("signal registration failed"))?;
     let stop = ModuleStopHandle::new();
@@ -755,12 +865,28 @@ async fn serve_managed(
         ));
     }
     let started = async {
-        let boot = Arc::new(Bootstrap::connect(launch, handle.clone()).await?);
+        let Some(launch) = launch else {
+            return std::future::pending().await;
+        };
+        let boot = match Bootstrap::connect(launch, handle.clone()).await {
+            Ok(boot) => Arc::new(boot),
+            Err(error) if database_damaged(&error) => {
+                module.0.mark_damaged();
+                let _ = handle.set_ready(false).await;
+                return std::future::pending().await;
+            }
+            Err(error) => return Err(error),
+        };
         module.0.boot.send_replace(Some(boot.clone()));
+        let mut start = module.0.start.subscribe();
         tokio::select! {
-            result = drive(&module.0) => result,
-            () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => Ok(()),
+            result = drive(&module.0) => return result,
+            () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => return Ok(()),
+            _ = start.wait_for(|start| matches!(start, Start::Damaged)) => {}
         }
+        let _ = handle.set_ready(false).await;
+        boot.publisher.withdraw_engines().await;
+        std::future::pending().await
     };
     let result = tokio::select! {
         result = &mut serving => result.map_err(connection_failed),
@@ -770,7 +896,7 @@ async fn serve_managed(
                 error = module.cannot_start(&handle) => Err(error),
             }
         } => {
-            if let Some(running) = module.0.applied.get() {
+            if let Some(running) = module.0.running() {
                 running.budget.stop_waits();
             }
             stop.stop();
@@ -778,7 +904,7 @@ async fn serve_managed(
             result
         },
     };
-    let drained = match module.0.applied.get() {
+    let drained = match module.0.running() {
         Some(running) => {
             running.budget.stop_waits();
             running.handler.shutdown().await
@@ -789,7 +915,9 @@ async fn serve_managed(
 }
 
 async fn drive(registration: &Registration) -> Result<(), Refusal> {
-    let running = registration.applied.wait().await;
+    let Some(running) = registration.applied.wait().await else {
+        return std::future::pending().await;
+    };
     let refresh = async {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

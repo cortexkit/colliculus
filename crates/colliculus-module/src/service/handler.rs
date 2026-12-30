@@ -514,6 +514,24 @@ impl Handler {
         Ok(())
     }
 
+    /// Failed startup never enters the normal shutdown path. Stop realtime
+    /// recovery workers that could otherwise keep settling earlier calls.
+    pub(super) async fn abort_realtime_recovery(&self) {
+        let services = &self.0.services;
+        tokio::join!(
+            async {
+                if let Some(streams) = &services.streams {
+                    streams.shutdown().await;
+                }
+            },
+            async {
+                if let Some(calls) = &services.calls {
+                    calls.shutdown().await;
+                }
+            },
+        );
+    }
+
     /// Why AI Model Routing doesn't know the chosen call model yet. Until then it
     /// would send every call to another model than the chosen one.
     fn unannounced_call_model(&self) -> Option<&'static str> {
@@ -957,10 +975,7 @@ impl Handler {
         // already kept those that unfinished media tasks still have to deliver.
         services.objects.startup().await?;
         if let Some(tools) = self.0.media_tools.get() {
-            tools
-                .recover()
-                .await
-                .map_err(|code| internal_error(code.message()))?;
+            tools.recover().await?;
         }
         // Last, so that a stop before this repeats what jobs and media tasks do
         // on an older copy of the store.

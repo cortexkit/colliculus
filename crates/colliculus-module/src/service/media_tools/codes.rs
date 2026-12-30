@@ -1,20 +1,27 @@
 use colliculus_core::budget;
-use cortexkit_role_media::errors::{Failure, RefusalClass};
+use cortexkit_role_media::errors::{Failure, Refusal, RefusalClass};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use subc_protocol::ErrorBody;
 
+use crate::service::lifecycle::{database_damaged, DATABASE_DAMAGED};
+
 macro_rules! codes {
     ($($name:ident => ($code:literal, $message:expr, $retry:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-        pub(crate) enum Code { $(#[serde(rename = $code)] $name),+ }
+        pub(crate) enum Code {
+            $(#[serde(rename = $code)] $name,)+
+            // Same public code as before, but startup needs the SQLite diagnosis.
+            #[serde(rename = "task_unavailable")]
+            StoreDamaged,
+        }
 
         impl Code {
             pub(super) const ALL: &'static [Self] = &[$(Self::$name),+];
 
-            pub(crate) fn as_str(self) -> &'static str { match self { $(Self::$name => $code),+ } }
-            pub(crate) fn message(self) -> &'static str { match self { $(Self::$name => $message),+ } }
-            pub(crate) fn retryable(self) -> bool { match self { $(Self::$name => $retry),+ } }
+            pub(crate) fn as_str(self) -> &'static str { match self { $(Self::$name => $code,)+ Self::StoreDamaged => Self::TaskUnavailable.as_str() } }
+            pub(crate) fn message(self) -> &'static str { match self { $(Self::$name => $message,)+ Self::StoreDamaged => Self::TaskUnavailable.message() } }
+            pub(crate) fn retryable(self) -> bool { match self { $(Self::$name => $retry,)+ Self::StoreDamaged => Self::TaskUnavailable.retryable() } }
         }
     };
 }
@@ -78,6 +85,25 @@ impl<'de> Deserialize<'de> for Code {
 }
 
 impl Code {
+    pub(super) fn from_local_store(error: &Refusal) -> Self {
+        if database_damaged(error) {
+            Self::StoreDamaged
+        } else {
+            Self::TaskUnavailable
+        }
+    }
+
+    pub(super) fn startup_refusal(self) -> Refusal {
+        let mut refusal = crate::service::internal_error(self.message());
+        if self == Self::StoreDamaged {
+            refusal
+                .detail
+                .members
+                .insert("reason".into(), DATABASE_DAMAGED.into());
+        }
+        refusal
+    }
+
     /// The code of a stored reason, if the reason has a sentence of its own.
     pub(super) fn known(code: &str) -> Option<Self> {
         Self::ALL

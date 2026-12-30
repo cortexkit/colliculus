@@ -5,7 +5,7 @@ use super::{
     internal_error,
 };
 use crate::{
-    catalog::{CatalogError, CatalogService, CatalogValue, TrustCheck},
+    catalog::{CatalogError, CatalogReadError, CatalogService, CatalogValue, TrustCheck},
     config::{LocalSpeechModel, OnlineVoiceModel, VoiceMessageModel, DEFAULT_CALL_MODEL},
     describe::EngineCatalog,
     peers::local_speech::{LocalSpeech, Offer, PROVIDER as LOCAL_PROVIDER},
@@ -87,6 +87,11 @@ pub(super) fn call_model_refusal(reason: &'static str) -> Refusal {
 }
 
 impl LivePublisher {
+    pub(super) async fn withdraw_engines(&self) {
+        let empty = EngineCatalog::from_engines(Vec::new());
+        self.publish_catalog(&empty, None).await;
+    }
+
     /// Managed settings arrive after HELLO, which declared the default call model.
     /// From here on every declaration names the chosen one. Until the daemon has
     /// accepted one of them, [`EngineSets::run`] goes on trying.
@@ -430,7 +435,7 @@ impl EngineSets {
         let trials = self
             .catalog
             .trials()
-            .map_err(|_| internal_error("engine trials unavailable"))?;
+            .map_err(|error| error.into_refusal(internal_error("engine trials unavailable")))?;
         let trust = self.catalog.trust();
         for row in &self.rows {
             // Inventory may include kinds whose operations are not served yet.
@@ -488,25 +493,30 @@ impl EngineSets {
                 skip(UnavailableReason::SwitchedOff);
                 continue;
             }
-            let record = match self.catalog.record(&row.engine.provider, &row.engine.model) {
+            let record = match self
+                .catalog
+                .record_with_diagnosis(&row.engine.provider, &row.engine.model)
+            {
                 Ok(Some(record)) => record,
                 Ok(None) => {
                     skip(UnavailableReason::CatalogUnread);
                     continue;
                 }
-                Err(CatalogError::Outdated) => {
+                Err(CatalogReadError::Catalog(CatalogError::Outdated)) => {
                     skip(UnavailableReason::CatalogOutdated);
                     continue;
                 }
-                Err(CatalogError::Withdrawn) => {
+                Err(CatalogReadError::Catalog(CatalogError::Withdrawn)) => {
                     skip(UnavailableReason::CatalogWithdrawn);
                     continue;
                 }
-                Err(CatalogError::TrustUnknown) => {
+                Err(CatalogReadError::Catalog(CatalogError::TrustUnknown)) => {
                     skip(UnavailableReason::TrustUnknown);
                     continue;
                 }
-                Err(_) => return Err(internal_error("catalog store unavailable")),
+                Err(error) => {
+                    return Err(error.into_refusal(internal_error("catalog store unavailable")))
+                }
             };
             let CatalogValue::Entry(entry) = record.value else {
                 skip(UnavailableReason::ModelUnknown);

@@ -167,6 +167,7 @@ fn catalog_may_return(code: Code) -> bool {
             | Code::CatalogUnchecked
             | Code::EngineUnavailable
             | Code::TaskUnavailable
+            | Code::StoreDamaged
     )
 }
 
@@ -398,7 +399,7 @@ impl MediaTools {
                     task.run.checked = Some(checked);
                     self.save_task(&mut task)?;
                 }
-                Err(Code::TaskUnavailable) => return Err(Code::TaskUnavailable),
+                Err(code @ (Code::TaskUnavailable | Code::StoreDamaged)) => return Err(code),
                 Err(code) if self.waits_for_engine(&task, code, deadline) => {
                     return self.wait_to_send(&mut task, RETRY_MS, deadline)
                 }
@@ -742,7 +743,9 @@ impl MediaTools {
         }
         let binding = match self.check_send(task) {
             Ok(binding) => binding,
-            Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
+            Err(code @ (Code::TaskUnavailable | Code::StoreDamaged)) => {
+                return Err(ScopeError::Store(code))
+            }
             Err(code) if self.waits_for_engine(task, code, deadline) => {
                 return Ok(Submission::Retry(RETRY_MS))
             }
@@ -805,7 +808,9 @@ impl MediaTools {
         }
         let binding = match self.check_send(task) {
             Ok(binding) => binding,
-            Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
+            Err(code @ (Code::TaskUnavailable | Code::StoreDamaged)) => {
+                return Err(ScopeError::Store(code))
+            }
             Err(code) if self.waits_for_engine(task, code, deadline) => {
                 return Ok(Submission::Retry(RETRY_MS))
             }
