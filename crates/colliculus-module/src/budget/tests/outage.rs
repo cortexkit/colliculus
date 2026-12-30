@@ -93,7 +93,7 @@ async fn spend_outage_allowance_does_not_replace_a_card_or_unsettled_verdict() {
                 now + Duration::from_secs(2)
             )
             .await,
-        Err(CheckRefusal::CardUnanswered)
+        Err(CheckRefusal::CardUnanswered(None))
     ));
     assert_eq!(now.elapsed(), Duration::from_secs(2));
 
@@ -120,6 +120,34 @@ async fn spend_outage_allowance_does_not_replace_a_card_or_unsettled_verdict() {
             .await
             .unwrap(),
         Approval::Unavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_owner_refusal_causes_are_kept_for_an_unanswered_card() {
+    let fake = Fake::new([Answer::Raw(json!({
+        "code":"store_damaged", "message":"fixture store is damaged",
+        "detail":{"causes":[{"code":"database_damaged", "group":"disk"}]}
+    }))]);
+    let error = fake
+        .client()
+        .check_until(
+            priced("card"),
+            Some(SPENDING_TRACKER),
+            Instant::now() + Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fake.asked().len(), 1);
+    assert!(matches!(error, CheckRefusal::CardUnanswered(Some(_))));
+    let refusal = budget::refusal(&error, 0);
+    let causes = crate::causes::for_refusal(&refusal, Default::default()).unwrap();
+    assert_eq!(
+        json!(causes),
+        json!([
+            {"code":"spending_not_checked", "group":"connection", "started":"no"},
+            {"code":"database_damaged", "group":"disk", "module":"astrocyte"}
+        ])
     );
 }
 
@@ -233,7 +261,7 @@ async fn spend_outage_live_allowance_counts_minutes_without_a_hold_and_preserves
             assert_eq!(hold.extend(299_999).await.unwrap(), None);
             assert!(matches!(
                 hold.extend(300_000).await,
-                Err(CheckRefusal::Unavailable)
+                Err(CheckRefusal::Unavailable(None))
             ));
         }
         let asked = fake.asked();
@@ -322,7 +350,7 @@ async fn spend_outage_live_first_question_has_ten_seconds_and_stops_with_the_mod
     let now = Instant::now();
     assert!(matches!(
         LiveHold::start(&budget, priced("wait-ten"), None).await,
-        Err(CheckRefusal::Unavailable)
+        Err(CheckRefusal::Unavailable(None))
     ));
     assert_eq!(now.elapsed(), Duration::from_secs(10));
 
@@ -336,7 +364,7 @@ async fn spend_outage_live_first_question_has_ten_seconds_and_stops_with_the_mod
     budget.stop_waits();
     assert!(matches!(
         worker.await.unwrap(),
-        Err(CheckRefusal::Unavailable)
+        Err(CheckRefusal::Unavailable(None))
     ));
     assert_eq!(now.elapsed(), Duration::ZERO);
 }
@@ -363,7 +391,7 @@ async fn spend_outage_live_grace_reuses_the_unanswered_extension_and_keeps_one_h
     }
     assert!(matches!(
         hold.extend(420_000).await,
-        Err(CheckRefusal::Unavailable)
+        Err(CheckRefusal::Unavailable(None))
     ));
     assert!(fake.releases.lock().unwrap().is_empty());
     hold.release().await;
@@ -440,7 +468,7 @@ async fn spend_outage_live_tracker_installed_during_a_long_call_gets_its_five_mi
     }
     assert!(matches!(
         hold.extend(870_000).await,
-        Err(CheckRefusal::Unavailable)
+        Err(CheckRefusal::Unavailable(None))
     ));
 }
 

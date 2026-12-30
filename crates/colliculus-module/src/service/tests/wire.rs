@@ -1371,15 +1371,22 @@ pub(in crate::service) async fn read_frame<
 >(
     stream: &mut S,
 ) -> Frame {
+    read_frame_with_timeout(stream, Duration::from_secs(5)).await
+}
+
+async fn read_frame_with_timeout<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    wait: Duration,
+) -> Frame {
     loop {
         let mut header = [0; HEADER_LEN];
-        timeout(Duration::from_secs(5), stream.read_exact(&mut header))
+        timeout(wait, stream.read_exact(&mut header))
             .await
             .unwrap()
             .unwrap();
         let header = decode_header(&header).unwrap();
         let mut body = vec![0; header.len as usize];
-        timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+        timeout(wait, stream.read_exact(&mut body))
             .await
             .unwrap()
             .unwrap();
@@ -1420,6 +1427,110 @@ pub(in crate::service) async fn read_frame<
             return frame;
         }
     }
+}
+
+#[cfg(feature = "test-fakes")]
+pub(crate) async fn with_budget_refusal<T>(
+    refuse_bind: bool,
+    then_silent: bool,
+    refusal: Value,
+    command: impl std::ops::AsyncFnOnce(colliculus_core::budget::Budget) -> T,
+) -> T {
+    use crate::context::{SubcContextInputs, UsageReaderCatalog};
+    use colliculus_core::budget::SUBMIT_WAIT;
+    use cortexkit_role_budget::{CONTRACT, LIMITS_KNOWN_CAPABILITY, VERDICT};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+
+    let daemon = Daemon::new().await;
+    let (consumer, (mut socket, _)) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept(),
+    );
+    let consumer = Arc::new(consumer.unwrap());
+    let options = CallOptions::default();
+    let context = SubcContextInputs::new(consumer.clone(), options.clone(), Duration::from_secs(1));
+    let budget = crate::budget::with_consumer(
+        consumer,
+        options,
+        Arc::new(UsageReaderCatalog(Arc::new(context))),
+    );
+    let command = command(budget);
+    tokio::pin!(command);
+    let mut opens = 0;
+    let mut verdicts = 0;
+    let result = loop {
+        let frame = tokio::select! {
+            biased;
+            result = &mut command => break result,
+            frame = read_frame_with_timeout(&mut socket, SUBMIT_WAIT) => frame,
+        };
+        match frame.header.ty {
+            FrameType::Cancel | FrameType::Goodbye => continue,
+            FrameType::Ping => {
+                write_bytes(
+                    &mut socket,
+                    FrameType::Pong,
+                    0,
+                    frame.header.corr,
+                    false,
+                    vec![],
+                )
+                .await;
+                continue;
+            }
+            FrameType::Request => {}
+            ty => panic!("unexpected Spending Tracker frame: {ty:?}"),
+        }
+        let request: Value = serde_json::from_slice(&frame.body).unwrap();
+        let (ty, reply) = match request["op"].as_str() {
+            Some("catalog.list") => (
+                FrameType::Response,
+                json!({
+                    "op":"catalog.list", "generation":1, "catalog_complete":true, "subc_ops":[],
+                    "modules":[{"module_id":"astrocyte", "roles":[], "control_ops":[], "nonce_verified":true,
+                        "capabilities":{"provides":[CONTRACT, LIMITS_KNOWN_CAPABILITY]}}]
+                }),
+            ),
+            Some("route.open") => {
+                assert_eq!(request["target"]["module_id"], "astrocyte");
+                opens += 1;
+                if refuse_bind {
+                    (FrameType::Error, refusal.clone())
+                } else {
+                    (
+                        FrameType::Response,
+                        json!({"op":"route.open","route_channel":30 + opens,"route_epoch":1}),
+                    )
+                }
+            }
+            None if request["method"] == VERDICT => {
+                verdicts += 1;
+                if then_silent && verdicts > 1 {
+                    continue;
+                }
+                (FrameType::Error, refusal.clone())
+            }
+            _ => panic!("unexpected Spending Tracker request: {request}"),
+        };
+        write_frame(
+            &mut socket,
+            ty,
+            frame.header.channel,
+            frame.header.corr,
+            reply,
+        )
+        .await;
+    };
+    if refuse_bind {
+        assert!(opens > 1, "the first open only warms the route");
+        assert_eq!(
+            verdicts, 0,
+            "a refused bind never delivers a verdict request"
+        );
+    } else {
+        assert!(verdicts > 1, "the spend check retries a refused call");
+    }
+    result
 }
 
 /// Reads the next consumer frame, refusing each vault route along the way.

@@ -137,7 +137,7 @@ impl Calls {
         route: &cortexkit_role_routing::account::AccountForRequest,
         input: &claims::TokenInput,
     ) -> Result<(), Refusal> {
-        let unanswered = || budget::refusal(&budget::CheckRefusal::Unavailable, self.now());
+        let unanswered = || budget::refusal(&budget::CheckRefusal::Unavailable(None), self.now());
         let checked = tokio::select! {
             biased;
             _ = input.caller_left() => Err(unanswered()),

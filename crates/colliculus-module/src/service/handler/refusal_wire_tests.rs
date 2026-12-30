@@ -37,7 +37,7 @@ fn management_refusal_bodies_keep_their_existing_members() {
             r#"{"code":"admission_lapsed","detail":{"class":"transient"},"message":"admission lapsed"}"#,
         ),
         (
-            budget::refusal(&CheckRefusal::CardUnanswered, 0),
+            budget::refusal(&CheckRefusal::CardUnanswered(None), 0),
             r#"{"code":"spend_check_unavailable","detail":{"class":"transient","retry_after_ms":5000},"message":"This waits for your approval, and Spending Tracker isn't answering right now. Try again in a moment."}"#,
         ),
         (

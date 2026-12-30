@@ -111,7 +111,10 @@ async fn the_spending_trackers_recorded_answers_read_as_they_were_meant() {
         let error = PeerError::Refused(recorded(name)["reply"].take());
         assert_eq!(
             decode_verdict(Err(error)).unwrap_err(),
-            Unanswered::Refused("malformed".into()),
+            Unanswered::Refused {
+                code: "malformed".into(),
+                causes: None,
+            },
             "{name}"
         );
     }

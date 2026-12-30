@@ -19,6 +19,7 @@ use cortexkit_role_media::errors::{
 };
 use cortexkit_role_media::{describe::Engine, jobs::SubmitRequest};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -123,9 +124,9 @@ pub enum CheckRefusal {
         owner: String,
     },
     /// The owner said earlier that this waits for a person's approval, and now it
-    /// doesn't answer.
-    CardUnanswered,
-    Unavailable,
+    /// doesn't answer. May carry causes from its error response.
+    CardUnanswered(Option<Value>),
+    Unavailable(Option<Value>),
     OtherOwner,
     SpendingUnsettled,
     UnexpectedMediaVerdict,
@@ -157,8 +158,12 @@ pub enum Unanswered {
     Disabled,
     /// No owner reachable, or the call failed in transport.
     Unavailable,
-    /// The owner answered with an error frame; carries its `code`.
-    Refused(String),
+    /// The owner returned an error rather than a verdict.
+    Refused {
+        code: String,
+        /// Causes the owner adapter accepted and bounded before passing them on.
+        causes: Option<Value>,
+    },
     /// The owner answered, but not with a verdict this build can read.
     Unreadable,
     /// No answer within [`BOUND`] or [`MEDIA_BOUND`].
@@ -178,7 +183,7 @@ impl Unanswered {
             Self::NotInstalled => "not_installed",
             Self::Disabled => "disabled",
             Self::Unavailable => "unavailable",
-            Self::Refused(code) => code,
+            Self::Refused { code, .. } => code,
             Self::Unreadable => "unreadable_answer",
             Self::TimedOut => "timed_out",
             Self::SpendingUnsettled => SPENDING_UNSETTLED,
@@ -764,14 +769,15 @@ impl Budget {
         let Some(client) = &self.client else {
             return Ok(Approval::Unavailable);
         };
-        let unmet = || {
+        let unmet = |causes| {
             if card_open {
-                CheckRefusal::CardUnanswered
+                CheckRefusal::CardUnanswered(causes)
             } else {
-                CheckRefusal::Unavailable
+                CheckRefusal::Unavailable(causes)
             }
         };
         let mut unsettled_until = None;
+        let mut last_causes = None;
         let run = async {
             let _question = self
                 .serialize(format!("verdict:{}", check.request_id))
@@ -787,7 +793,7 @@ impl Budget {
                     return Err(if unsettled {
                         CheckRefusal::SpendingUnsettled
                     } else {
-                        unmet()
+                        unmet(last_causes.take())
                     });
                 }
                 let ask = async {
@@ -810,12 +816,15 @@ impl Budget {
                     .await
                 };
                 first = false;
+                // Keep the last refusal during backoff, but a new try may time
+                // out without an error frame of its own.
+                last_causes = None;
                 let verdict = tokio::time::timeout_at(retry_until, ask).await;
                 let Ok(verdict) = verdict else {
                     return Err(if unsettled {
                         CheckRefusal::SpendingUnsettled
                     } else {
-                        unmet()
+                        unmet(None)
                     });
                 };
                 match verdict {
@@ -828,7 +837,10 @@ impl Budget {
                     Ok(CheckOutcome::Approved(approval)) => return Ok(approval),
                     Ok(CheckOutcome::OutageGrant) => return Ok(Approval::Unavailable),
                     Ok(CheckOutcome::OtherOwner) => return Err(CheckRefusal::OtherOwner),
-                    Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
+                    Err(
+                        CheckRefusal::CardUnanswered(causes) | CheckRefusal::Unavailable(causes),
+                    ) => {
+                        last_causes = causes;
                         client.retry(&mut catalog, &mut retries).await;
                     }
                     Err(error) => return Err(error),
@@ -843,7 +855,7 @@ impl Budget {
                 Err(if unsettled_until.is_some() {
                     CheckRefusal::SpendingUnsettled
                 } else {
-                    unmet()
+                    unmet(last_causes)
                 })
             })
     }
@@ -910,10 +922,14 @@ impl Budget {
                 }
                 if card_open || should_wait {
                     client.waiting(&unanswered);
+                    let causes = match unanswered {
+                        Unanswered::Refused { causes, .. } => causes,
+                        _ => None,
+                    };
                     return Err(if card_open {
-                        CheckRefusal::CardUnanswered
+                        CheckRefusal::CardUnanswered(causes)
                     } else {
-                        CheckRefusal::Unavailable
+                        CheckRefusal::Unavailable(causes)
                     });
                 }
                 if let Unanswered::Unsupported(capability) = unanswered {
@@ -1300,11 +1316,20 @@ pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
                 RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS),
             );
         }
-        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable | CheckRefusal::OtherOwner => {
+        CheckRefusal::CardUnanswered(_)
+        | CheckRefusal::Unavailable(_)
+        | CheckRefusal::OtherOwner => {
+            let mut detail =
+                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS);
+            if let CheckRefusal::CardUnanswered(Some(causes))
+            | CheckRefusal::Unavailable(Some(causes)) = error
+            {
+                detail.members.insert("causes".into(), causes.clone());
+            }
             return Refusal::new(
                 CHECK_UNAVAILABLE.into(),
                 check_unavailable_sentence(error).into(),
-                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS),
+                detail,
             );
         }
         CheckRefusal::UnexpectedMediaVerdict => {
@@ -1350,7 +1375,7 @@ fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
             )
             .with_retry_after_ms(CHECK_RETRY_MS);
         }
-        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
+        CheckRefusal::CardUnanswered(_) | CheckRefusal::Unavailable(_) => {
             return Failure::new(
                 CHECK_UNAVAILABLE.into(),
                 RefusalClass::Transient,
@@ -1384,7 +1409,7 @@ fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
 }
 
 fn check_unavailable_sentence(error: &CheckRefusal) -> &'static str {
-    if matches!(error, CheckRefusal::CardUnanswered) {
+    if matches!(error, CheckRefusal::CardUnanswered(_)) {
         CARD_UNANSWERED_MESSAGE
     } else {
         CHECK_UNAVAILABLE_MESSAGE
@@ -1559,14 +1584,14 @@ impl LiveHold {
             return Ok(None);
         }
         if self.owner_changed {
-            return Err(CheckRefusal::Unavailable);
+            return Err(CheckRefusal::Unavailable(None));
         }
         let grace_until = self
             .last_answered_ms
             .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64)
             .max(self.outage_granted_until_ms);
         if self.waiting_for_answer && now_ms >= grace_until {
-            return Err(CheckRefusal::Unavailable);
+            return Err(CheckRefusal::Unavailable(None));
         }
         let budget = &self.reservation.budget;
         let base_hold = self
@@ -1643,12 +1668,12 @@ impl LiveHold {
             // into a wait or spend time looking up the owner again.
             tokio::time::timeout_at(started + BOUND, ask)
                 .await
-                .unwrap_or(Err(CheckRefusal::Unavailable))
+                .unwrap_or(Err(CheckRefusal::Unavailable(None)))
         } else if self.waiting_for_answer {
             let end = started + Duration::from_millis(grace_until.saturating_sub(now_ms));
             tokio::time::timeout_at(end, ask)
                 .await
-                .unwrap_or(Err(CheckRefusal::Unavailable))
+                .unwrap_or(Err(CheckRefusal::Unavailable(None)))
         } else {
             ask.await
         };
@@ -1662,7 +1687,7 @@ impl LiveHold {
             return if answered_at < self.allowed_until_ms {
                 Ok(None)
             } else {
-                Err(CheckRefusal::Unavailable)
+                Err(CheckRefusal::Unavailable(None))
             };
         }
         if let Some(refused) = prior_refusal {
@@ -1728,7 +1753,7 @@ impl LiveHold {
                         .push((self.allowed_until_ms, budget.reservation(hold)));
                 }
             }
-            Err(CheckRefusal::Unavailable) if now_ms < grace_until => {
+            Err(CheckRefusal::Unavailable(_)) if now_ms < grace_until => {
                 self.waiting_for_answer = true;
                 let pause = verdict_retry_pause(self.outage_retries);
                 self.outage_retries = self.outage_retries.saturating_add(1);
@@ -1903,7 +1928,7 @@ mod tests {
                 budget
                     .check_until(request("silent"), None, started + Duration::from_secs(3))
                     .await,
-                Err(CheckRefusal::Unavailable)
+                Err(CheckRefusal::Unavailable(None))
             ));
             assert_eq!(started.elapsed(), Duration::from_secs(3));
         }
@@ -1956,7 +1981,7 @@ mod tests {
                     now + Duration::from_secs(2)
                 )
                 .await,
-            Err(CheckRefusal::Unavailable)
+            Err(CheckRefusal::Unavailable(None))
         ));
         assert_eq!(now.elapsed(), Duration::from_secs(2));
         assert_eq!(
@@ -1987,7 +2012,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(2)
                 )
                 .await,
-            Err(CheckRefusal::Unavailable)
+            Err(CheckRefusal::Unavailable(None))
         ));
         owner.0.store(1, Ordering::SeqCst);
         budget.check(question("clear", 1)).await.unwrap();
