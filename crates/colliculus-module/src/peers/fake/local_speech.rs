@@ -330,6 +330,7 @@ impl State {
                 json!({"state":"committed","sha256":upload.facts.sha256,
                     "mime":upload.facts.mime,"bytes":upload.facts.bytes})
             }
+            "media.prepare" => json!({}),
             "media.submit" => self.submit(&params)?,
             "media.status" => {
                 let (status, answer) = self.job(&params)?;

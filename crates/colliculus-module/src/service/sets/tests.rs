@@ -2711,3 +2711,43 @@ async fn engines_read_requires_an_empty_params_object() {
         assert_eq!(error.detail.members["field"], "params");
     }
 }
+
+#[tokio::test]
+async fn an_app_that_starts_to_record_gets_its_answer_at_once() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    fake.install(LocalSpeechModel::Qwen3Asr.id(), Some(3.0));
+    speech.refresh().await;
+    let handler = f
+        .handler(EngineCatalog::from_engines(vec![]))
+        .with_local_speech(speech);
+    // The kinds and models that aren't here get the same answer as the others: nobody
+    // could act on a refusal.
+    for params in [
+        json!({"kind":"transcribe"}),
+        json!({"kind":"synthesize"}),
+        json!({"kind":"later","member":1}),
+        json!({"kind":"transcribe","model":"unknown"}),
+    ] {
+        let answer = handler
+            .dispatch("reserved:callosum", "media.prepare", params, None)
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({}));
+    }
+    let refusal = handler
+        .dispatch("reserved:callosum", "media.prepare", json!({}), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.calls("media.prepare").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.calls("media.prepare"),
+        [json!({"kind":"transcribe","model":LocalSpeechModel::Qwen3Asr.id()})]
+    );
+}

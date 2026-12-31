@@ -34,6 +34,9 @@ pub const QUERIES: &[&str] = &[
     "media.read",
     "media.status",
     "media.result",
+    // A query, because Connected Devices repeats a mutation after a lost connection,
+    // and getting ready for a recording that is long over would be wrong.
+    "media.prepare",
     "context.for_agent",
     "colliculus.engines",
     "usage.read",
@@ -89,6 +92,11 @@ pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
         name: "media.cancel",
         title: "Cancel a job",
         description: "Stops a recording from being transcribed, or another job that is still running.",
+    },
+    PhoneOperation {
+        name: "media.prepare",
+        title: "Get speech ready",
+        description: "Loads the speech model on this computer while you speak, so that your text comes sooner.",
     },
     PhoneOperation {
         name: "media.read",

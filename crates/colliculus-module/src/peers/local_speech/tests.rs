@@ -829,3 +829,60 @@ async fn jobs_end_as_the_real_engine_says() {
         assert_eq!(output.language.as_deref(), recorded["language"].as_str());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_recording_that_starts_gets_only_the_model_ready_that_it_will_go_to() {
+    use VoiceMessageModel::{Automatic, Local, Online};
+    let (fast, slow, online) = (
+        Some(3.0),
+        Some(40.0),
+        Online(crate::config::ONLINE_VOICE_MODELS[0].0),
+    );
+    for (choice, speed, model, only_local, ready) in [
+        (Automatic, fast, None, false, Some(QWEN)),
+        (
+            Local(LocalSpeechModel::Parakeet),
+            fast,
+            None,
+            false,
+            Some(PARAKEET),
+        ),
+        // The text will come from an online model, so nothing takes up memory here.
+        (online, fast, None, false, None),
+        (Automatic, slow, None, false, None),
+        // Nothing leaves this computer, so it comes from here after all.
+        (online, fast, None, true, Some(QWEN)),
+        (online, fast, Some(PARAKEET), false, Some(PARAKEET)),
+        (Automatic, fast, Some("gpt-transcribe"), false, None),
+    ] {
+        let fake = Arc::new(LocalAiFake::default());
+        fake.install(QWEN, speed);
+        fake.install(PARAKEET, speed);
+        let speech = fake.client();
+        speech.configure(choice);
+        speech.refresh().await;
+        speech.prepare(model, only_local);
+        sleep(Duration::from_millis(1)).await;
+        let asked: Vec<_> = ready
+            .iter()
+            .map(|model| json!({"kind":"transcribe","model":model}))
+            .collect();
+        assert_eq!(
+            fake.calls("media.prepare"),
+            asked,
+            "{choice:?} {model:?} {only_local}"
+        );
+    }
+
+    let fake = Arc::new(LocalAiFake::default());
+    let speech = fake.client();
+    speech.configure(Automatic);
+    speech.refresh().await;
+    speech.prepare(None, true);
+    speech.prepare(Some(QWEN), false);
+    sleep(Duration::from_millis(1)).await;
+    assert!(
+        fake.calls("media.prepare").is_empty(),
+        "nothing is installed"
+    );
+}

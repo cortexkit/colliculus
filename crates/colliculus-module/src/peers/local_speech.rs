@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::{
     sync::{watch, Notify},
-    time::{sleep, Instant},
+    time::{sleep, timeout, Instant},
 };
 
 mod repair;
@@ -66,6 +66,9 @@ const FIRST_PAUSE: Duration = Duration::from_millis(100);
 /// A job that takes longer than this is a long recording. It is asked about less often.
 const EAGER_FOR: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+/// The Local AI Engine answers before it loads the model, so this only ends a call that
+/// nobody answers.
+const PREPARE_BOUND: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
@@ -245,6 +248,48 @@ impl LocalSpeech {
             offer.missing = reason.map(|reason| (first.route().into(), reason.text()));
         }
         offer
+    }
+
+    /// The model of this computer that the next recording will probably go to: the named
+    /// one if it's installed, else the one that a voice message goes to first. `None` if
+    /// that is an online one. With `only_local` no recording leaves this computer,
+    /// whatever model was chosen.
+    fn expected(&self, model: Option<&str>, only_local: bool) -> Option<String> {
+        let offer = self.offer();
+        if let Some(model) = model {
+            let mut installed = offer.models.iter().filter(|(_, reason)| reason.is_none());
+            return installed
+                .find(|(known, _)| known.id() == model)
+                .map(|(known, _)| known.id().into());
+        }
+        let stands_by = || offer.engines.first().map(|engine| engine.model.clone());
+        let first = offer.preferred.first().cloned();
+        first.or_else(|| only_local.then(stands_by).flatten())
+    }
+
+    /// Has the Local AI Engine load the model for a recording that has just started.
+    /// Returns at once.
+    pub(crate) fn prepare(&self, model: Option<&str>, only_local: bool) {
+        let Some(model) = self.expected(model, only_local) else {
+            return;
+        };
+        let peer = self.peer.clone();
+        tokio::spawn(async move {
+            let request = json!({"kind": Kind::Transcribe, "model": model});
+            let outcome = match timeout(PREPARE_BOUND, peer.call("media.prepare", request)).await {
+                Ok(Ok(_)) => "asked".to_owned(),
+                // Among others an older Local AI Engine, which doesn't know the question.
+                Ok(Err(PeerError::Refused(body))) => {
+                    body["code"].as_str().unwrap_or("refused").to_owned()
+                }
+                Ok(Err(_)) | Err(_) => "no_answer".to_owned(),
+            };
+            tracing::info!(
+                model,
+                outcome,
+                "getting the speech model ready for a recording"
+            );
+        });
     }
 
     /// Keeps the list of models current. Never returns.
