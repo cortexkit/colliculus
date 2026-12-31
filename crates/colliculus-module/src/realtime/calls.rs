@@ -37,6 +37,7 @@ mod end_message;
 mod front;
 mod gemini;
 mod handoffs;
+mod language;
 mod openai_live;
 mod quick_question;
 mod reference;

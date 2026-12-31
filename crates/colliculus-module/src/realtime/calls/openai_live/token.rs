@@ -139,7 +139,7 @@ impl Calls {
         let result = async {
             let start = tokio::time::timeout(
                 self.timeout(),
-                self.openai_live_start(principal, &input.agent, &request.call_id),
+                self.openai_live_start(principal, &input.agent, &[], &request.call_id),
             )
             .await
             .map_err(|_| part_unavailable())??;

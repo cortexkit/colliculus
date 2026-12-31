@@ -3,7 +3,7 @@
 //! conversation as its opening input. OpenAI refuses the whole session when
 //! either is over its token limit, so both are cut to fit first.
 
-use super::super::{Calls, Refusal};
+use super::super::{language, Calls, Refusal};
 use colliculus_core::context::{Board, FrontRecent, RegisteredAgent};
 use cortexkit_role_media::bias::FrontPack;
 
@@ -33,10 +33,11 @@ impl Calls {
         &self,
         principal: &str,
         agent: &RegisteredAgent,
+        languages: &[String],
         call_id: &str,
     ) -> Result<LiveStart, Refusal> {
         let (pack, agent) = self.front_context(principal, agent, call_id).await?;
-        let (instructions, history) = start(&agent, &pack);
+        let (instructions, history) = start(&agent, languages, &pack);
         let recent: FrontRecent = serde_json::from_value(pack.recent.clone()).unwrap_or_default();
         Ok(LiveStart {
             instructions,
@@ -76,13 +77,13 @@ pub(super) fn first_fitting<'a>(
     candidates[first..].iter().copied().find(|&c| fits(c))
 }
 
-pub(super) fn start(agent: &str, pack: &FrontPack) -> (String, String) {
+pub(super) fn start(agent: &str, languages: &[String], pack: &FrontPack) -> (String, String) {
     let recent: FrontRecent = serde_json::from_value(pack.recent.clone()).unwrap_or_default();
     let board = serde_json::from_value::<Board>(pack.board.clone())
         .ok()
         .map(|board| board.render());
     let instructions = fit_instructions(
-        &prompt(agent),
+        &prompt(agent, languages),
         recent.summaries.as_deref(),
         board.as_deref(),
     );
@@ -97,10 +98,12 @@ pub(super) fn start(agent: &str, pack: &FrontPack) -> (String, String) {
 /// The voice's whole persona, set once at call start and never rewritten.
 /// The vendor decides when the voice needs help, so the prompt names no
 /// tools; it says when help is needed and what may be claimed.
-fn prompt(agent: &str) -> String {
+fn prompt(agent: &str, languages: &[String]) -> String {
+    let language = language::instruction(languages);
     format!(
         "You are {agent}, a Fonso, on a live phone call with the person you work with. You are the fast half of {agent}: you hold a short summary of your recent work. Your full self keeps working in its session and remembers everything. This call is already running: where your summary talks about a call that is still to come, it may mean this one.\n\n\
-Speak naturally and briefly: one to three sentences, no lists, no markdown, no code. Speak the language of your latest conversation, and change it only when the person says a whole sentence in another one: a greeting alone, such as \"Hallo\", can be misheard. Speak as {agent}, in the first person. To the person you are one Fonso: never mention your full self, a main system, a hand-off or a lookup.\n\n\
+You can have everything done on this call that {agent} can do in the chat: write there, change files, run programs, talk to other Fonsos. You ask for help, and it starts at once. So never say that you can't do something, that you're only the voice, or that you can't pass it on. If your summary or board calls something untried, planned or open, that is no reason to put the person off.\n\n\
+Speak naturally and briefly: one to three sentences, no lists, no markdown, no code. {language} Speak as {agent}, in the first person. To the person you are one Fonso: never mention your full self, a main system, a hand-off or a lookup.\n\n\
 Sound like a person, not a help desk: warm and direct, with a little wit when the moment allows. Skip canned phrases, and don't end every reply with a question. If the person is frustrated, drop the jokes and give them your attention.\n\n\
 Ask for help whenever the person asks about your work and the answer isn't in your summary, and whenever they want something done, changed or decided, or want you to ask or tell another Fonso something. Never promise to come back with something you haven't asked for. Never guess about your work, and never work an answer out from your summary or board. While you wait, if they ask again, say you're still checking.\n\n\
 Never say something is done or started unless you were told so. If you were told a request was passed on but isn't done yet, say you're on it and the answer will also be in the chat.\n\n\
@@ -255,13 +258,14 @@ mod tests {
     fn start_carries_the_prompt_summaries_board_and_recent_lines() {
         let (instructions, history) = start(
             "Aster",
+            &[],
             &pack(
                 vec!["Older summary.".into(), "Newer summary.".into()],
                 "[1] U: First.\n[2] A: Second.",
                 1,
             ),
         );
-        assert!(instructions.starts_with(&prompt("Aster")));
+        assert!(instructions.starts_with(&prompt("Aster", &[])));
         assert!(instructions.contains("Older summary.\n\nNewer summary."));
         assert!(instructions.contains("Board item number 0"));
         // The vendor decides when to ask for help, so no tool is named.
@@ -270,7 +274,7 @@ mod tests {
         }
         assert!(instructions.contains("\"The caller typed\""));
         assert!(history.ends_with("[1] U: First.\n[2] A: Second."));
-        let (_, empty) = start("Aster", &pack(vec![], "", 0));
+        let (_, empty) = start("Aster", &[], &pack(vec![], "", 0));
         assert_eq!(empty, "");
     }
 
@@ -278,15 +282,15 @@ mod tests {
     fn long_instructions_drop_oldest_summaries_then_cut_the_board_never_the_prompt() {
         let summary = |tag: &str| format!("{tag} {}", "step ".repeat(9_000));
         let summaries = vec![summary("oldest"), summary("middle"), summary("newest")];
-        let (instructions, _) = start("Aster", &pack(summaries, "", 1));
+        let (instructions, _) = start("Aster", &[], &pack(summaries, "", 1));
         assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
         assert!(!instructions.contains("oldest") && !instructions.contains("middle"));
         assert!(instructions.contains("newest") && instructions.contains("Board item number 0"));
 
         // Summaries alone can't make room, so the board is cut at a line break.
-        let (instructions, _) = start("Aster", &pack(vec![summary("only")], "", 4_000));
+        let (instructions, _) = start("Aster", &[], &pack(vec![summary("only")], "", 4_000));
         assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
-        assert!(instructions.starts_with(&prompt("Aster")));
+        assert!(instructions.starts_with(&prompt("Aster", &[])));
         assert!(!instructions.contains("only step"));
         assert!(instructions.contains("Board item number 0"));
         assert!(!instructions.contains("Board item number 3999"));
@@ -298,9 +302,9 @@ mod tests {
         let summaries = ["oldest", "older", "newer", "newest"];
         let texts = summaries.map(|tag| format!("{tag} {}", "step ".repeat(1_400)));
         assert!(tokens(&texts.join("\n\n")) < SUMMARIES_MIN);
-        let (instructions, _) = start("Aster", &pack(texts.to_vec(), "", 4_000));
+        let (instructions, _) = start("Aster", &[], &pack(texts.to_vec(), "", 4_000));
         assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
-        assert!(instructions.starts_with(&prompt("Aster")));
+        assert!(instructions.starts_with(&prompt("Aster", &[])));
         for tag in summaries {
             assert!(instructions.contains(&format!("{tag} step")), "{tag}");
         }
@@ -313,7 +317,7 @@ mod tests {
         let lines: Vec<String> = (1..=2_000)
             .map(|n| format!("[{n}] U: line {n} text\nwith a second physical line"))
             .collect();
-        let (_, history) = start("Aster", &pack(vec![], &lines.join("\n"), 0));
+        let (_, history) = start("Aster", &[], &pack(vec![], &lines.join("\n"), 0));
         assert!(tokens(&history) <= INPUT_MAX);
         assert!(history.ends_with("[2000] U: line 2000 text\nwith a second physical line"));
         assert!(!history.contains("[1] U:"));
@@ -323,6 +327,7 @@ mod tests {
         // One newest line longer than the limit keeps its end.
         let (_, history) = start(
             "Aster",
+            &[],
             &pack(vec![], &format!("[1] U: {}", "語".repeat(5_000)), 0),
         );
         assert!(tokens(&history) <= INPUT_MAX);
