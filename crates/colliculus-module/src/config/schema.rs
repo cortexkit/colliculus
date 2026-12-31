@@ -246,7 +246,9 @@ fn optional_media_privacy_rule(title: &str, description: &str, media: &str) -> V
     let mut rule = media_privacy_rule(title, description, media);
     // A static default would mask the runtime rule for an unset policy.
     rule["x-ck-required"] = json!(false);
-    rule["properties"]["media"]["x-ck-required"] = json!(true);
+    // Whoever takes the choice back removes only the field, and the empty rule stays.
+    rule["required"] = json!([]);
+    rule["properties"]["media"]["x-ck-required"] = json!(false);
     rule
 }
 

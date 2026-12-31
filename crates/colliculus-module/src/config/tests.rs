@@ -42,7 +42,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
         json!({
             "type": "object", "unevaluatedProperties": false, "title": "Images",
             "description": "Controls privacy for the images that your Fonsos make.",
-            "required": ["media"], "x-ck-required": false,
+            "required": [], "x-ck-required": false,
             "x-ck-section": "Privacy", "x-ck-order": 230,
             "properties": {
                 "media": {
@@ -52,7 +52,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
                         {"const": "remote_allowed", "title": "Cloud engines allowed"},
                         {"const": "local_only", "title": "Keep on my devices"},
                     ],
-                    "x-ck-required": true, "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"],
+                    "x-ck-required": false, "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"],
                     "x-ck-section": "Privacy", "x-ck-order": 231,
                 },
             },
@@ -145,8 +145,11 @@ fn explicit_local_only_image_privacy_survives_managed_review_and_refuses_without
         PrivacyRule::new(MediaPrivacy::LocalOnly, false)
     );
 
-    let incomplete = json!({"privacy": {"image": {}}});
-    assert_eq!(review(&incomplete).refusals[0].code, "value_invalid");
+    // The rule as it stands in the file after the choice was taken back.
+    let emptied = json!({"privacy": {"image": {}}});
+    assert!(review(&emptied).refusals.is_empty());
+    let config = managed::validate_with_schema(&emptied, MODULE, schema).unwrap();
+    assert_eq!(config.privacy, Config::default().privacy);
 }
 
 #[test]

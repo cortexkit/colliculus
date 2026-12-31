@@ -131,7 +131,7 @@ When unset, images can use a cloud engine at every safety level, regardless of `
 
 `remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests if no local image engine is available.
 
-You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send spelling hints. `local_only` for `/privacy/realtime` turns calls off, because every call model runs at a cloud provider.
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). Each rule has the one field `media`. These rules do not send spelling hints. `local_only` for `/privacy/realtime` turns calls off, because every call model runs at a cloud provider.
 
 ### `/privacy/media`
 

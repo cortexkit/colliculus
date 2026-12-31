@@ -199,6 +199,13 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
                 rule.media.unwrap_or(default.media),
                 rule.bias_remote.unwrap_or(default.bias_remote),
             ),
+            (
+                None,
+                Rule {
+                    media: None,
+                    bias_remote: None,
+                },
+            ) => continue,
             // The context wire contract still carries the flag for every media kind.
             (
                 None,
