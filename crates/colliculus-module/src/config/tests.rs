@@ -730,7 +730,7 @@ async fn voice_message_model_from_user_overrides_legacy_settings_even_when_autom
 }
 
 #[test]
-fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
+fn review_refuses_unknown_keys_and_bad_values() {
     for (text, path) in [
         (r#"{"unknown":1}"#, "/unknown"),
         (r#"{"bias_forwarding":true}"#, "/bias_forwarding"),
@@ -761,10 +761,6 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
             "/privacy/transcribe/extra",
         ),
         (
-            r#"{"privacy":{"transcribe":{"media":"local_only"}}}"#,
-            "/privacy/transcribe",
-        ),
-        (
             r#"{"privacy":{"misspelled":{"media":"local_only","bias_remote":false}}}"#,
             "/privacy/misspelled",
         ),
@@ -775,6 +771,79 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
             reply.refusals[0].paths[0].starts_with(path),
             "{text}: {:?}",
             reply.refusals
+        );
+    }
+}
+
+#[test]
+fn a_privacy_rule_with_one_field_keeps_the_default_of_the_other() {
+    for name in ["transcribe", "stream_transcribe"] {
+        for (rule, expected) in [
+            (
+                json!({"media":"local_only"}),
+                PrivacyRule::new(MediaPrivacy::LocalOnly, true),
+            ),
+            (
+                json!({"bias_remote":false}),
+                PrivacyRule::new(MediaPrivacy::RemoteAllowed, false),
+            ),
+        ] {
+            let document = json!({"privacy":{(name):rule}});
+            assert!(
+                review_text(&document.to_string(), None).refusals.is_empty(),
+                "{document}"
+            );
+            for value in [&document, &view(document.clone()).effective] {
+                let config = validate_document(value, MODULE).unwrap();
+                assert_eq!(config.privacy[&Kind::new(name)], expected, "{value}");
+            }
+        }
+    }
+}
+
+/// `ck safety set` writes the values of a level into the settings, those and no
+/// others. One refused value stops the level for every part of CortexKit.
+#[test]
+fn every_safety_level_passes_the_review_with_only_its_own_values() {
+    fn collect(
+        schema: &Value,
+        path: &mut Vec<String>,
+        level: &str,
+        found: &mut Vec<(Vec<String>, Value)>,
+    ) {
+        if let Some(value) = schema.pointer(&format!("/x-ck-safety/{level}/value")) {
+            found.push((path.clone(), value.clone()));
+        }
+        for (key, inner) in schema["properties"].as_object().into_iter().flatten() {
+            path.push(key.clone());
+            collect(inner, path, level, found);
+            path.pop();
+        }
+    }
+    for level in ["open", "balanced", "careful", "locked"] {
+        let mut found = Vec::new();
+        collect(&schema::document(), &mut Vec::new(), level, &mut found);
+        assert!(!found.is_empty(), "{level}");
+        let mut all = json!({});
+        for (path, value) in found {
+            // Alone, too: a level leaves out what is set already.
+            let alone = path
+                .iter()
+                .rev()
+                .fold(value.clone(), |inner, key| json!({(key): inner}));
+            assert!(
+                review_text(&alone.to_string(), None).refusals.is_empty(),
+                "{level}: {alone}"
+            );
+            let mut place = &mut all;
+            for key in &path {
+                place = &mut place[key];
+            }
+            *place = value;
+        }
+        assert!(
+            review_text(&all.to_string(), None).refusals.is_empty(),
+            "{level}: {all}"
         );
     }
 }

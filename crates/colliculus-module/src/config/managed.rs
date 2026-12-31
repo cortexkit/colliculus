@@ -1,5 +1,4 @@
-use super::{carries_name_list, schema, user_file, Config};
-use cortexkit_role_media::describe::Kind;
+use super::{schema, user_file, Config};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,28 +118,8 @@ pub(super) fn validate_with_schema(
             let reason = reason(&refusal);
             ConfigReviewRefusal::new("value_invalid", vec![refusal.path], vec![reason])
         })?;
-    Config::from_document(value).map_err(|error| {
-        // A supplied transcription rule must have both fields, even when the schema could fill defaults.
-        let paths = value["privacy"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(kind, rule)| {
-                carries_name_list(&Kind::new(kind.as_str()))
-                    && (rule.get("media").is_none() || rule.get("bias_remote").is_none())
-            })
-            .map(|(kind, _)| format!("/privacy/{kind}"))
-            .collect::<Vec<_>>();
-        let reasons = if paths.is_empty() {
-            vec![error.to_string()]
-        } else {
-            paths
-                .iter()
-                .map(|path| format!("{path}: needs both media and bias_remote"))
-                .collect()
-        };
-        ConfigReviewRefusal::new("value_invalid", paths, reasons)
-    })
+    Config::from_document(value)
+        .map_err(|error| ConfigReviewRefusal::new("value_invalid", vec![], vec![error.to_string()]))
 }
 
 /// What to tell a person when the daemon refused the settings file. For a refused

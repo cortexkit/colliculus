@@ -85,10 +85,6 @@ async fn settings_that_fail_the_check_are_named_in_health_without_their_values()
             json!({"queue_depth": 0}),
             "/queue_depth: must be at least 1",
         ),
-        (
-            json!({"privacy": {"transcribe": {"media": "local_only"}}}),
-            "/privacy/transcribe: needs both media and bias_remote",
-        ),
     ] {
         let module = module();
         failed(&module, settings).await;

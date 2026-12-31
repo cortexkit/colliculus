@@ -101,7 +101,7 @@ You can edit Voice and Media settings in the desktop app's Settings page. The Co
 
 ### `/privacy/transcribe`
 
-The privacy choice for voice messages and audio a Fonso transcribes. If you set it, give both of its fields.
+The privacy choice for voice messages and audio a Fonso transcribes. A field that you leave out keeps its default.
 
 ### `/privacy/transcribe/media`
 
@@ -113,7 +113,7 @@ Controls whether any cloud engine may receive spelling hints with a voice messag
 
 ### `/privacy/stream_transcribe`
 
-The same choice for live dictation. If you set it, give both fields.
+The same choice for live dictation. A field that you leave out keeps its default.
 
 ### `/privacy/stream_transcribe/media`
 

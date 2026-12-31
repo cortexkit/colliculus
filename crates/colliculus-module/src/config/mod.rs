@@ -163,10 +163,6 @@ fn read_renewal_retry_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u
     u64::deserialize(deserializer).map(|ms| ms.max(RENEWAL_RETRY_MIN_MS))
 }
 
-fn carries_name_list(kind: &Kind) -> bool {
-    matches!(kind, Kind::Transcribe | Kind::StreamTranscribe)
-}
-
 fn default_privacy() -> Privacy {
     BTreeMap::from([
         (
@@ -182,15 +178,10 @@ fn default_privacy() -> Privacy {
 
 fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D::Error> {
     #[derive(Deserialize)]
-    #[serde(untagged, deny_unknown_fields)]
-    enum Rule {
-        WithNames {
-            media: MediaPrivacy,
-            bias_remote: bool,
-        },
-        MediaOnly {
-            media: MediaPrivacy,
-        },
+    #[serde(deny_unknown_fields)]
+    struct Rule {
+        media: Option<MediaPrivacy>,
+        bias_remote: Option<bool>,
     }
     let rules = BTreeMap::<Kind, Rule>::deserialize(deserializer)?;
     let mut privacy = default_privacy();
@@ -201,10 +192,21 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
                 kind.as_str()
             )));
         }
-        let rule = match (carries_name_list(&kind), rule) {
-            (true, Rule::WithNames { media, bias_remote }) => PrivacyRule::new(media, bias_remote),
+        let rule = match (privacy.get(&kind), rule) {
+            // One field is enough, because a safety level and a switch in Settings write
+            // only their own. The other one keeps its default.
+            (Some(default), rule) => PrivacyRule::new(
+                rule.media.unwrap_or(default.media),
+                rule.bias_remote.unwrap_or(default.bias_remote),
+            ),
             // The context wire contract still carries the flag for every media kind.
-            (false, Rule::MediaOnly { media }) => PrivacyRule::new(media, false),
+            (
+                None,
+                Rule {
+                    media: Some(media),
+                    bias_remote: None,
+                },
+            ) => PrivacyRule::new(media, false),
             _ => return Err(serde::de::Error::custom("invalid privacy rule fields")),
         };
         privacy.insert(kind, rule);
