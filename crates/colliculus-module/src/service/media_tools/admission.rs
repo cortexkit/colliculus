@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::Duration,
 };
 
@@ -157,6 +160,7 @@ pub(in crate::service) struct MediaTools {
     pub(super) step_retries: Mutex<HashMap<String, u64>>,
     pub(super) checking: Mutex<HashSet<String>>,
     pub(super) looks: Mutex<HashMap<String, Look>>,
+    pub(super) restored_old_copy: AtomicBool,
     /// The start of this program, or the last time the model catalog couldn't be
     /// trusted. After either, the engines are declared again one by one, so for a
     /// while an engine that is missing says nothing about the ones to come.
@@ -291,6 +295,7 @@ impl MediaTools {
     pub(in crate::service) fn new(inputs: Inputs, peers: Arc<dyn Peers>) -> Result<Self, Code> {
         Ok(Self {
             engines_from_ms: AtomicU64::new(inputs.clock.now_ms()),
+            restored_old_copy: AtomicBool::new(false),
             config: inputs.config,
             clock: inputs.clock,
             tasks: Tasks::new(inputs.store)?,

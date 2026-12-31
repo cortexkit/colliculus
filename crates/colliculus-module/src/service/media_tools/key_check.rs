@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use colliculus_core::{
-    budget::{Budget, Hold, OwnedId, Unanswered},
+    budget::{Budget, Hold, OwnedId, ReleaseUse, Unanswered},
     jobs::KeyCheck,
     routing::other_key::KeyRefusal,
 };
@@ -43,8 +43,10 @@ impl TaskKeyCheck {
     /// If no other limit applies, the owner places the hold only now. The task gets
     /// it, and releases it when it ends.
     async fn keep(&self, hold_id: Hold, expires_at_ms: Option<u64>) -> Result<(), Code> {
-        // Released by being dropped if the job is stopped here or the task is over.
-        let reservation = self.budget.reservation(Some(hold_id.clone()));
+        // A repeat may return the task's existing hold, shared with another job.
+        let reservation = self
+            .budget
+            .reservation(Some(hold_id.clone()), ReleaseUse::MayHaveBeenSent);
         let _action = self.gates.lock(&self.task_id).await;
         let current = self.tasks.get(&self.task_id)?;
         if let Some(task) = current

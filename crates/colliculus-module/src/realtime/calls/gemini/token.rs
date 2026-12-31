@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::{front::LiveFront, renewal::RenewalGate, STORE_RETRY};
 use colliculus_core::{
-    budget::LiveHold,
+    budget::{LiveHold, ReleaseUse},
     realtime::{call_record_id, GeminiBinding, GeminiPass, GeminiPendingEnd, GeminiSetup},
 };
 use colliculus_engines::{
@@ -240,7 +240,7 @@ impl Calls {
                 Err(error) => {
                     self.release(admission);
                     if let Some(hold_id) = hold_id {
-                        let _ = self.budget.release(&hold_id).await;
+                        let _ = self.budget.release(&hold_id, ReleaseUse::NothingSent).await;
                     }
                     Err(error)
                 }

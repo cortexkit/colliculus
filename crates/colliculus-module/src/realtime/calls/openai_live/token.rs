@@ -216,7 +216,10 @@ impl Calls {
                 Err(error) => {
                     self.release(admission);
                     if let Some(hold_id) = hold_id {
-                        let _ = self.budget.release(&hold_id).await;
+                        let _ = self
+                            .budget
+                            .release(&hold_id, colliculus_core::budget::ReleaseUse::NothingSent)
+                            .await;
                     }
                     Err(error)
                 }

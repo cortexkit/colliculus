@@ -603,7 +603,11 @@ async fn spend_outage_fonso_waits_even_when_the_last_word_is_none() {
                 Err(Unanswered::Unavailable)
             }
         }
-        async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
+        async fn release(
+            &self,
+            _: &Hold,
+            _: colliculus_core::budget::ReleaseUse,
+        ) -> Result<ReleaseReply, Unanswered> {
             panic!("the request never got a hold")
         }
     }

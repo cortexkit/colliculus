@@ -6,7 +6,7 @@ use cortexkit_role_agent_orchestrator::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use tokio::time::{timeout_at, Instant};
 
 use super::{
@@ -18,7 +18,10 @@ use super::{
     MediaKind,
 };
 use crate::peers::{PeerError, PeerTransport};
-use colliculus_core::{budget::Unanswered, objects::ObjectService};
+use colliculus_core::{
+    budget::{ReleaseUse, Unanswered},
+    objects::ObjectService,
+};
 
 const TERMINAL_RESEND_INTERVAL: u64 = 30_000;
 const RELEASE_RETRY_MS: u64 = 30_000;
@@ -258,7 +261,7 @@ impl MediaTools {
             let hold = task.hold_id.as_ref().ok_or(Code::TaskUnavailable)?;
             // A successful reply for an unknown hold also ends retries: there
             // is no reservation left for this module to release.
-            task.release_sent = match self.budget.release(hold).await {
+            task.release_sent = match self.budget.release(hold, self.release_use(task)).await {
                 Ok(_) => true,
                 Err(Unanswered::OtherOwner) => {
                     task.hold_id = None;
@@ -271,6 +274,34 @@ impl MediaTools {
             self.save_task(task)?;
         }
         Ok(())
+    }
+
+    fn release_use(&self, task: &Task) -> ReleaseUse {
+        if self.restored_old_copy.load(Ordering::Acquire)
+            || task.run.gone
+            || task.status == Status::Succeeded
+        {
+            return ReleaseUse::MayHaveBeenSent;
+        }
+        // Positions are saved before any job is submitted. Losing the scope can
+        // erase them; an old copy can be missing work done after it was saved.
+        if task.run.checked.is_none()
+            || self.lane.as_ref().is_some_and(|lane| {
+                task.positions().iter().all(|position| {
+                    // Recorded outcomes can outlive their job rows. A replacement
+                    // position id is only assigned when the previous job was unsent.
+                    position.outcome.is_none()
+                        && lane
+                            .jobs
+                            .tool_job_never_dispatched(position.client_job_id)
+                            .unwrap_or(false)
+                })
+            })
+        {
+            ReleaseUse::NothingSent
+        } else {
+            ReleaseUse::MayHaveBeenSent
+        }
     }
 
     pub(super) async fn deliver_output(

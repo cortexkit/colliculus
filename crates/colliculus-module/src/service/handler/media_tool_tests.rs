@@ -98,6 +98,7 @@ struct Fake {
     engine: Engine,
     replies: Mutex<VecDeque<Reply>>,
     events: Mutex<Vec<String>>,
+    release_uses: Mutex<Vec<colliculus_core::budget::ReleaseUse>>,
     requests: Mutex<Vec<VerdictRequest>>,
     progress: Mutex<Vec<Value>>,
     opened: Mutex<Vec<Value>>,
@@ -252,11 +253,16 @@ impl Owner for Fake {
             word: None,
         })
     }
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+    async fn release(
+        &self,
+        hold: &Hold,
+        usage: colliculus_core::budget::ReleaseUse,
+    ) -> Result<ReleaseReply, Unanswered> {
         if hold.owner != *self.budget_owner.lock().unwrap() {
             return Err(Unanswered::OtherOwner);
         }
         self.event(format!("release:{}", hold.id));
+        self.release_uses.lock().unwrap().push(usage);
         if self.release_timeout.swap(false, Ordering::SeqCst) {
             return std::future::pending().await;
         }
@@ -676,6 +682,7 @@ impl Fixture {
         }
         let bindings = Arc::new(RwLock::new(vec![EngineBinding::from(engine.clone())]));
         let fake = Arc::new(Fake {
+            release_uses: Mutex::default(),
             store,
             engine,
             replies: Mutex::new(replies.into()),

@@ -128,9 +128,10 @@ impl JobKeyCheck {
         // A verdict can repeat the hold that the row already owned. If the job
         // ended while the verdict was out, its terminal path still owns that
         // release; only a newly allocated hold needs a reservation here.
-        let reservation = self
-            .budget
-            .reservation(hold.filter(|hold| Some(hold) != inherited));
+        let reservation = self.budget.reservation(
+            hold.filter(|hold| Some(hold) != inherited),
+            budget::ReleaseUse::NothingSent,
+        );
         let changed = self
             .store
             .lock()

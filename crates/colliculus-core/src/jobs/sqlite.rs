@@ -8,7 +8,10 @@ use super::{
     VendorWork, TOOL_PRINCIPAL,
 };
 use crate::{
-    budget::{self, Approval, Attribution, BatchEstimator, Budget, Hold, SpendCheck, Unanswered},
+    budget::{
+        self, Approval, Attribution, BatchEstimator, Budget, Hold, ReleaseUse, SpendCheck,
+        Unanswered,
+    },
     clock::Clock,
     objects::ObjectService,
     privacy::MediaRules,
@@ -231,6 +234,7 @@ struct Inner {
     releasing_budget: Mutex<BTreeSet<String>>,
     budget_releases: Mutex<JoinSet<()>>,
     estimator: Option<Arc<dyn BatchEstimator>>,
+    restored_old_copy: AtomicBool,
     gate: AsyncMutex<()>,
     submitting: [AtomicUsize; 4],
     /// A place for each recording that is measured. Closed when the lane stops.
@@ -364,6 +368,11 @@ const STATUS_BY_CLIENT_ID: &str = "SELECT id,status,failure FROM jobs INDEXED BY
     WHERE id=(SELECT id FROM jobs WHERE principal=?1 AND client_job_id=?2)
       AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)";
 
+// Dispatch reserves a slot before starting a runner. An attempt that could
+// send has also committed a usage row before opening the provider request.
+const NEVER_DISPATCHED: &str = "status IN ('failed','cancelled') AND lane_slot IS NULL
+    AND NOT EXISTS(SELECT 1 FROM usage_attempts WHERE job_id=jobs.id)";
+
 impl LaneRow {
     fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -491,6 +500,7 @@ impl Jobs {
             budget: Budget::default(),
             next_budget_release_ms: Mutex::default(),
             releasing_budget: Mutex::default(),
+            restored_old_copy: AtomicBool::new(false),
             budget_releases: Mutex::default(),
             estimator: None,
             gate: AsyncMutex::new(()),
@@ -949,32 +959,41 @@ impl Jobs {
         if !self.0.budget.enabled() {
             return Ok(());
         }
-        let claim = {
+        let (mut claim, usage) = {
             let mut active = self.0.releasing_budget.lock().map_err(|_| storage())?;
             let store = self.0.store.lock().map_err(|_| storage())?;
-            let hold: Option<String> = store
+            let hold: Option<(String, bool)> = store
                 .connection()
                 .query_row(
-                    "SELECT budget_hold_id FROM jobs WHERE id=?1 AND budget_hold_id IS NOT NULL
-                 AND status NOT IN ('queued','running')",
+                    &format!("SELECT budget_hold_id, {NEVER_DISPATCHED} FROM jobs
+                        WHERE id=?1 AND budget_hold_id IS NOT NULL AND status NOT IN ('queued','running')"),
                     [id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(db)?;
-            let Some(hold) = hold.filter(|hold| active.insert(hold.clone())) else {
+            let Some((hold, never_dispatched)) =
+                hold.filter(|(hold, _)| active.insert(hold.clone()))
+            else {
                 return Ok(());
             };
-            BudgetRelease {
-                inner: &self.0,
-                hold,
-                answered: false,
-            }
+            let usage = if never_dispatched && !self.0.restored_old_copy.load(Ordering::Acquire) {
+                ReleaseUse::NothingSent
+            } else {
+                ReleaseUse::MayHaveBeenSent
+            };
+            (
+                BudgetRelease {
+                    inner: &self.0,
+                    hold,
+                    answered: false,
+                },
+                usage,
+            )
         };
-        let mut claim = claim;
         let hold = Hold::from_stored(claim.hold.clone());
         if matches!(
-            self.0.budget.release(&hold).await,
+            self.0.budget.release(&hold, usage).await,
             Ok(_) | Err(Unanswered::OtherOwner)
         ) {
             self.0
@@ -1395,6 +1414,24 @@ impl Jobs {
         self.0.objects.job_ended(&id, self.0.clock.now_ms()).await
     }
 
+    /// Missing records cannot prove anything about a child that may have aged out.
+    pub fn tool_job_never_dispatched(&self, client_job_id: uuid::Uuid) -> Result<bool, Refusal> {
+        if self.0.restored_old_copy.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        Ok(self
+            .row(
+                &format!(
+                    "SELECT {NEVER_DISPATCHED} FROM jobs
+                WHERE principal=?1 AND client_job_id=?2
+                AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)"
+                ),
+                [TOOL_PRINCIPAL, &client_job_id.to_string()],
+                |row| row.get(0),
+            )?
+            .unwrap_or(false))
+    }
+
     /// Includes terminal jobs whose attempt or routing reports have not ended.
     pub fn tool_call(&self, job_id: &str) -> Option<Arc<ToolCall>> {
         self.0.tool_jobs.call(job_id)
@@ -1700,7 +1737,12 @@ impl Jobs {
                 if let Ok(Approval::Allowed(Some(hold))) = &verdict {
                     // The guard returns the hold until the job row owns it.
                     // If the process crashes before then, Spending Tracker expires it.
-                    reservation = Some(budget.reservation(Some(hold.clone())));
+                    let usage = if self.0.restored_old_copy.load(Ordering::Acquire) {
+                        ReleaseUse::MayHaveBeenSent
+                    } else {
+                        ReleaseUse::NothingSent
+                    };
+                    reservation = Some(budget.reservation(Some(hold.clone()), usage));
                 }
                 let now = self.0.clock.now_ms();
                 let store = self.0.store.lock().map_err(|_| storage())?;
@@ -2083,6 +2125,10 @@ impl JobService for Jobs {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             store.unfinished_is_void().map_err(db)?
         };
+        if void == Some(Void::Elsewhere) {
+            // This copy can still show a queued job that another copy already sent.
+            self.0.restored_old_copy.store(true, Ordering::Release);
+        }
         let now = self.0.clock.now_ms();
         if self.0.budget.enabled() {
             let store = self.0.store.lock().map_err(|_| storage())?;

@@ -291,14 +291,21 @@ impl Streams {
                 .begin_stream(usage, admission.clone(), run.base.clone())?;
             setup_record_id = Some(record.usage.record_id.clone());
             let adapter = run.adapter.clone();
-            let open = adapter.open(StreamEngineRequest {
-                base_url: run.base.clone(),
-                credential: EngineCredential::new(
-                    credential.credential.expose().to_vec(),
-                    policy.auth,
-                    policy.invalid_key,
-                ),
-            });
+            let open = async {
+                if let Some(hold) = &mut run.budget_hold {
+                    hold.mark_provider_send();
+                }
+                adapter
+                    .open(StreamEngineRequest {
+                        base_url: run.base.clone(),
+                        credential: EngineCredential::new(
+                            credential.credential.expose().to_vec(),
+                            policy.auth,
+                            policy.invalid_key,
+                        ),
+                    })
+                    .await
+            };
             tokio::pin!(open);
             let mut lease = Lease::new(&admission, self.inputs.clock.now_ms());
             let session = loop {
