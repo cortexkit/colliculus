@@ -547,13 +547,11 @@
                 "remote_allowed",
                 "local_only"
               ],
-              "x-ck-required": true,
+              "x-ck-required": false,
               "x-ck-section": "Privacy"
             }
           },
-          "required": [
-            "media"
-          ],
+          "required": [],
           "title": "Other media",
           "type": "object",
           "unevaluatedProperties": false,
@@ -586,13 +584,11 @@
                 "remote_allowed",
                 "local_only"
               ],
-              "x-ck-required": true,
+              "x-ck-required": false,
               "x-ck-section": "Privacy"
             }
           },
-          "required": [
-            "media"
-          ],
+          "required": [],
           "title": "Images",
           "type": "object",
           "unevaluatedProperties": false,
