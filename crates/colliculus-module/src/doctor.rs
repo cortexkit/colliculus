@@ -191,7 +191,7 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     #[cfg(not(unix))]
     let _ = (folder_metadata, store_metadata);
     if state.problems > 0 {
-        findings.push(with_recovery(finding(
+        findings.push(with_recovery(&path, finding(
             "store.corrupt",
             Severity::Error,
             "Voice and Media's store failed its integrity check. To begin with an empty one, stop Voice and Media, rename media.sqlite in its data folder and start it again.",
@@ -277,7 +277,7 @@ fn missing(path: &Path) -> Result<Vec<Finding>, CheckError> {
 }
 
 fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
-    Ok(vec![with_recovery(finding(
+    Ok(vec![with_recovery(path, finding(
         "store.unreadable",
         Severity::Error,
         "Voice and Media can't read its store, so voice messages, calls and media won't work. To begin with an empty one, stop Voice and Media, rename media.sqlite in its data folder and start it again.",
@@ -306,17 +306,37 @@ fn not_read(reason: &NotRead) -> Result<Finding, CheckError> {
         .map_err(|_| CheckError)
 }
 
+/// Where the store lies if the person moved nothing, in the form that they would type.
+/// Never the absolute path: `ck doctor --issue` publishes this text, and the path holds
+/// the name of the account.
+#[cfg(not(windows))]
+const USUAL: (&str, &str, &str) = (
+    ".local/share/cortexkit/colliculus/media.sqlite",
+    "~/.local/share/cortexkit/colliculus",
+    "mv -i ~/.local/share/cortexkit/colliculus/media.sqlite ~/.local/share/cortexkit/colliculus/media.sqlite.damaged",
+);
+#[cfg(windows)]
+const USUAL: (&str, &str, &str) = (
+    r"AppData\Local\cortexkit\colliculus\media.sqlite",
+    r"$env:LOCALAPPDATA\cortexkit\colliculus",
+    r#"Rename-Item "$env:LOCALAPPDATA\cortexkit\colliculus\media.sqlite" media.sqlite.damaged"#,
+);
+
 /// The short sentence names the way out, too: `ck` before 0.25.68 shows neither the
 /// detail nor the commands.
-fn with_recovery(finding: Finding) -> Result<Finding, CheckError> {
+fn with_recovery(store: &Path, finding: Finding) -> Result<Finding, CheckError> {
+    let (path, folder, rename) = USUAL;
+    let usual = store.ends_with(path);
+    let folder = if usual { folder } else { "its data folder" };
+    let mut commands = vec!["ck module stop colliculus".to_owned()];
+    // Whoever copies the commands without this one would start with the same file again.
+    commands.extend(usual.then(|| rename.to_owned()));
+    commands.push("ck module start colliculus".into());
     finding
-        .with_detail(
-            "Stop Voice and Media, rename media.sqlite in its data folder and keep the old file. Then start Voice and Media again: it begins with an empty store. You lose access to jobs that were waiting, recent results no app has fetched, and costs Spending Tracker hasn't read yet.",
-        )
-        .and_then(|finding| finding.with_commands(vec![
-                "ck module stop colliculus".into(),
-                "ck module start colliculus".into(),
-            ]))
+        .with_detail(format!(
+            "Stop Voice and Media, rename media.sqlite in {folder} and keep the old file. Then start Voice and Media again: it begins with an empty store. You lose access to jobs that were waiting, recent results no app has fetched, and costs Spending Tracker hasn't read yet."
+        ))
+        .and_then(|finding| finding.with_commands(commands))
         .map_err(|_| CheckError)
 }
 

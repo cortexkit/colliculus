@@ -108,6 +108,32 @@ fn unreadable_store_explains_the_cost_of_starting_with_an_empty_store() {
 }
 
 #[test]
+fn a_damaged_store_in_the_usual_folder_comes_with_the_command_that_renames_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join(if cfg!(windows) {
+        r"AppData\Local"
+    } else {
+        ".local/share"
+    });
+    let folder = home.join("cortexkit").join("colliculus");
+    let location = Location { home, folder };
+    fs::create_dir_all(&location.folder).unwrap();
+    fs::write(location.store(), [b'x'; 512]).unwrap();
+    let finding = only(&location, Mode::Quick, "store.unreadable", Severity::Error);
+    let [stop, rename, start] = finding.commands() else {
+        panic!("expected three commands: {:?}", finding.commands());
+    };
+    assert_eq!([stop, start], STOP_AND_START);
+    assert!(rename.contains("media.sqlite.damaged"), "{rename}");
+    // Both texts can end up in a public report, where a path names the account.
+    let private = dir.path().to_str().unwrap();
+    for text in [rename.as_str(), finding.detail().unwrap()] {
+        assert!(!text.contains(private), "{text}");
+        assert!(text.contains("cortexkit"), "{text}");
+    }
+}
+
+#[test]
 fn store_newer_uses_each_owners_recorded_migrations() {
     let (_dir, location) = scratch();
     let store = seed(&location);
