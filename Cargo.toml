@@ -3,7 +3,7 @@ members = ["crates/colliculus-core", "crates/colliculus-engines", "crates/collic
 resolver = "2"
 
 [workspace.package]
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/colliculus"
@@ -21,14 +21,14 @@ cortexkit-bus-client = "=0.7.6"
 cortexkit-bus-naming = "=0.5.41"
 async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-agent-orchestrator = "=0.3.0"
-cortexkit-role-budget = "=0.1.35"
+cortexkit-role-budget = "=0.1.36"
 # Only the o200k vocabulary, which is always built in.
 cortexkit-tokens = { version = "=0.2.2", default-features = false }
-cortexkit-role-media = "=0.3.13"
-cortexkit-role-media-conformance = "=0.3.13"
+cortexkit-role-media = "=0.3.14"
+cortexkit-role-media-conformance = "=0.3.14"
 cortexkit-role-routing = "=0.10.42"
-cortexkit-role-llm-runner = "=0.10.123"
-cortexkit-role-llm-runner-conformance = "=0.19.133"
+cortexkit-role-llm-runner = "=0.10.126"
+cortexkit-role-llm-runner-conformance = "=0.19.136"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-tool-provider = "=0.15.50"
 cortexkit-tls = { version = "=0.1.5", features = ["tokio"] }

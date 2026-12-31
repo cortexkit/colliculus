@@ -628,7 +628,8 @@ pub(in crate::realtime::calls::tests) fn request(offer: Option<&str>) -> TokenRe
         MODEL.into(),
         "invented-decision".into(),
     )
-    .with_protocols(vec![CallProtocol::OpenAiLive]);
+    .with_protocols(vec![CallProtocol::OpenAiLive])
+    .with_languages(vec!["en-ES".into(), "tr-TR".into()]);
     match offer {
         Some(offer) => request.with_offer_sdp(offer.into()),
         None => request,
@@ -929,6 +930,9 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     );
     assert_eq!(seen.offer, OFFER);
     assert!(seen.instructions.starts_with("You are Aster, a Fonso"));
+    assert!(seen
+        .instructions
+        .contains("The person's language is English."));
     assert!(seen.instructions.contains("Chose a topic for the talk."));
     assert!(seen.instructions.contains("Review the outline"));
     assert!(seen

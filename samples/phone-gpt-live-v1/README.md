@@ -21,6 +21,10 @@ id is invented.
 The set covers:
 
 - `token_ok`: the token request with an offer, and its answer.
+- `token_languages_ok`: the same request with `languages`, one tag without a
+  region. The voice then begins in that language. Send it only to a computer
+  whose Voice and Media lists `realtime-languages/v1` in the catalog's
+  `provides`: older versions refuse the member.
 - `token_repeat_same_offer`: an equal repeat returns the recorded answer.
 - `token_offer_changed`: a repeat with a different offer is refused
   `call_id_reuse`.

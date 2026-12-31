@@ -205,6 +205,7 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
             Group::Realtime,
             Group::VoiceFront,
             Group::WordTimes,
+            Group::RealtimeLanguages,
         ]
     );
     subject.shutdown().await.unwrap();

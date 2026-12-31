@@ -460,7 +460,8 @@ fn served_manifest_pins_eight_operations_and_realtime_limits() {
             "stream_transcribe",
             "realtime",
             "voice-front/v1",
-            "word_times"
+            "word_times",
+            "realtime_languages"
         ])
     );
     assert!(facts

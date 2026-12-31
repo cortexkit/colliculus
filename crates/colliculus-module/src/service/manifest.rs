@@ -278,6 +278,9 @@ pub(super) fn manifest_for(
                     // to every local operator connection.
                     OPERATOR_APP_CAPABILITY.into(),
                     "head-session-voice-front/v1".into(),
+                    // The phones read the catalog, not our describe, and an older
+                    // version refuses the member `languages` on `realtime.token`.
+                    "realtime-languages/v1".into(),
                     NOTICE_RECORD_WRITER_CAPABILITY.into(),
                     TOOL_PROVIDER_CAPABILITY.into(),
                     // The management route still describes only the media role.

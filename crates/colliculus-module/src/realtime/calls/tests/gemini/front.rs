@@ -185,6 +185,7 @@ pub(super) fn request_for(model: LiveModel) -> TokenRequest {
         "invented-decision".into(),
     )
     .with_protocols(vec![CallProtocol::GeminiLive])
+    .with_languages(vec!["en-ES".into(), "tr-TR".into()])
 }
 
 pub(super) fn script_context(inputs: &RecordingContextInputs, attempts: usize) {

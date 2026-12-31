@@ -14,7 +14,9 @@ invented interaction id. Only the volatile signed token reference is replaced
 with `example-gemini-token-reference`. No real pass, revoke suffix or
 connection address appears in these files.
 
-The set covers token success, `protocol_unsupported` (a list
+The set covers token success, also with the person's language (`token_languages_ok`;
+send `languages` only to a computer whose Voice and Media lists
+`realtime-languages/v1` in the catalog's `provides`), `protocol_unsupported` (a list
 without `gemini_live`, and a request with `protocols` omitted) and a token
 request after the call's admission lapsed without a `call_started`: that call
 has ended, so the answer is permanent `call_id_reuse`, and the phone starts a new

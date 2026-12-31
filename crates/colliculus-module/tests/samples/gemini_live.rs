@@ -412,7 +412,19 @@ async fn token_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
     ids.push((token.token_ref.clone(), TOKEN_REF.into()));
     let started = attach(&subject, &token, "call_started_ok").await;
     subject.shutdown().await.unwrap();
-    vec![token_sample, started]
+
+    let subject = self::subject(None, 60_000).await;
+    let told = exchange(
+        &subject,
+        "token_languages_ok",
+        "realtime.token",
+        serde_json::to_value(request().with_languages(vec!["tr".into()])).unwrap(),
+    )
+    .await;
+    let token: TokenAnswer = serde_json::from_value(result(&told)).unwrap();
+    ids.push((token.token_ref, TOKEN_REF.into()));
+    subject.shutdown().await.unwrap();
+    vec![token_sample, started, told]
 }
 
 async fn token_refusals() -> Vec<Exchange> {
@@ -1074,6 +1086,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         "duplex_tool_call_check_replies_no_answer.json",
         "duplex_tool_call_hand_off_passed.json",
         "token_admission_lapsed.json",
+        "token_languages_ok.json",
         "token_ok.json",
         "token_protocol_unsupported.json",
         "token_protocols_omitted.json",

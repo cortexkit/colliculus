@@ -103,7 +103,13 @@ impl GeminiLiveEngine for Vendor {
             ),
         };
         assert_eq!(request.voice, voice);
-        assert_eq!(request.system_instruction, instruction);
+        // The pinned text is the one for an app that names no language.
+        let told = instruction.replace(
+            &language::instruction(&[]),
+            &language::instruction(&["en".into()]),
+        );
+        assert_ne!(told, instruction);
+        assert_eq!(request.system_instruction, told);
         assert_eq!(request.silent_seed, SILENT_SEED);
         assert_eq!(
             request

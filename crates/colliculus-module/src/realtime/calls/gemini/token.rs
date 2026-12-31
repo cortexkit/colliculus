@@ -165,7 +165,13 @@ impl Calls {
         let result = async {
             let front = tokio::time::timeout(
                 self.timeout(),
-                self.gemini_front_pack(principal, model, &input.agent, &[], &request.call_id),
+                self.gemini_front_pack(
+                    principal,
+                    model,
+                    &input.agent,
+                    request.languages.as_deref().unwrap_or_default(),
+                    &request.call_id,
+                ),
             )
             .await
             .map_err(|_| part_unavailable())??;

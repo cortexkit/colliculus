@@ -70,6 +70,7 @@ impl EngineCatalog {
                     Group::Realtime,
                     Group::VoiceFront,
                     Group::WordTimes,
+                    Group::RealtimeLanguages,
                 ],
                 engines,
             )

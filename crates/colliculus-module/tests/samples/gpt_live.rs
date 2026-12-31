@@ -303,7 +303,15 @@ async fn token_samples(served: &mut Served) {
     assert_eq!(sessions.len(), 1, "a repeat created another vendor session");
     assert!(!sessions[0].closed, "a refused call_started ended the call");
     subject.shutdown().await.unwrap();
-    served.phone.extend([token_sample, repeat, started]);
+
+    let subject = self::subject().await;
+    let mut told = request(Some(offer("1")));
+    told["languages"] = json!(["tr"]);
+    let told = exchange(&subject, "token_languages_ok", "realtime.token", told).await;
+    let answer: TokenAnswer = serde_json::from_value(result(&told)).unwrap();
+    answer.validate().unwrap();
+    subject.shutdown().await.unwrap();
+    served.phone.extend([token_sample, repeat, started, told]);
 }
 
 async fn offer_changed(served: &mut Served) {
@@ -640,6 +648,7 @@ async fn served() -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
         "call_ended_video_other_protocol.json",
         "call_ended_with_video.json",
         "call_started_refused.json",
+        "token_languages_ok.json",
         "token_offer_changed.json",
         "token_offer_invalid.json",
         "token_ok.json",
