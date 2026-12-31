@@ -1289,7 +1289,7 @@ impl Handler {
                     .await;
             }
             "media.prepare" => {
-                let request: PrepareRequest = decode(params)?;
+                let request: cortexkit_role_media::jobs::PrepareRequest = decode(params)?;
                 // Nobody waits for the model or could act on a refusal, so a kind or a
                 // model that isn't here gets the same answer.
                 if let Some(speech) = self.0.local_speech.get() {
@@ -1301,7 +1301,7 @@ impl Handler {
                         speech.prepare(request.model.as_deref(), only_local);
                     }
                 }
-                Ok(json!({}))
+                encode(cortexkit_role_media::jobs::PrepareAnswer::new())
             }
             "media.status" => {
                 let status = services
@@ -1546,14 +1546,6 @@ fn invalid(field: &str) -> Refusal {
 fn check_id(value: &str, field: &str) -> Result<(), Refusal> {
     cortexkit_role_media::check_caller_id(value, field).map_err(|_| invalid(field))
 }
-/// Says that a recording will probably come soon.
-#[derive(serde::Deserialize)]
-struct PrepareRequest {
-    kind: Kind,
-    #[serde(default)]
-    model: Option<String>,
-}
-
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Refusal> {
     serde_json::from_value(value).map_err(|_| invalid("params"))
 }

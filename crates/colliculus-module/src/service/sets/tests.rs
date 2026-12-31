@@ -2725,7 +2725,7 @@ async fn an_app_that_starts_to_record_gets_its_answer_at_once() {
     for params in [
         json!({"kind":"transcribe"}),
         json!({"kind":"synthesize"}),
-        json!({"kind":"later","member":1}),
+        json!({"kind":"later"}),
         json!({"kind":"transcribe","model":"unknown"}),
     ] {
         let answer = handler
