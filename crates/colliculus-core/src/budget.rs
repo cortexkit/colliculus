@@ -74,6 +74,14 @@ struct StoredId<T> {
 
 pub type Hold = OwnedId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseUse {
+    /// No request covered by this hold went to a provider.
+    NothingSent,
+    /// A request may have reached a provider and could still be billed.
+    MayHaveBeenSent,
+}
+
 impl OwnedId {
     pub fn legacy(id: impl Into<String>) -> Self {
         Self {
@@ -282,7 +290,7 @@ pub trait Owner: Send + Sync {
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         Err(Unanswered::Unavailable)
     }
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered>;
+    async fn release(&self, hold: &Hold, usage: ReleaseUse) -> Result<ReleaseReply, Unanswered>;
     /// Takes back the open approval card filed for a request that has ended.
     async fn withdraw(&self, _request: &OwnedId) -> Result<WithdrawReply, Unanswered> {
         Err(Unanswered::Unavailable)
@@ -1146,17 +1154,22 @@ impl Budget {
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
-    pub async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+    pub async fn release(
+        &self,
+        hold: &Hold,
+        usage: ReleaseUse,
+    ) -> Result<ReleaseReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
-        tokio::time::timeout(BOUND, client.owner.release(hold))
+        tokio::time::timeout(BOUND, client.owner.release(hold, usage))
             .await
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
-    pub fn reservation(&self, hold: Option<Hold>) -> Reservation {
+    pub fn reservation(&self, hold: Option<Hold>, usage: ReleaseUse) -> Reservation {
         Reservation {
             budget: self.clone(),
             hold,
+            usage,
         }
     }
 }
@@ -1166,6 +1179,7 @@ impl Budget {
 pub struct Reservation {
     budget: Budget,
     hold: Option<Hold>,
+    usage: ReleaseUse,
 }
 
 impl Reservation {
@@ -1179,7 +1193,7 @@ impl Reservation {
 
     pub(crate) async fn release(mut self) {
         if let Some(hold) = self.hold.take() {
-            let _ = self.budget.release(&hold).await;
+            let _ = self.budget.release(&hold, self.usage).await;
         }
     }
 }
@@ -1189,8 +1203,9 @@ impl Drop for Reservation {
         if let (Some(hold), Ok(runtime)) = (self.hold.take(), tokio::runtime::Handle::try_current())
         {
             let budget = self.budget.clone();
+            let usage = self.usage;
             runtime.spawn(async move {
-                let _ = budget.release(&hold).await;
+                let _ = budget.release(&hold, usage).await;
             });
         }
     }
@@ -1475,7 +1490,7 @@ impl LiveHold {
         Ok(Self {
             minute_estimate: request.estimate,
             request,
-            reservation: budget.reservation(hold_id),
+            reservation: budget.reservation(hold_id, ReleaseUse::NothingSent),
             owner_changed: false,
             minute_reservations: Vec::new(),
             approved,
@@ -1551,8 +1566,18 @@ impl LiveHold {
         Some(hold)
     }
 
+    /// An interrupted provider connection can still incur spend, even if it
+    /// never answers. Record the attempt before opening it.
+    pub fn mark_provider_send(&mut self) {
+        self.reservation.usage = ReleaseUse::MayHaveBeenSent;
+        for (_, minute) in &mut self.minute_reservations {
+            minute.usage = ReleaseUse::MayHaveBeenSent;
+        }
+    }
+
     /// The first minute starts now.
     pub fn admitted(&mut self, now_ms: u64) {
+        self.mark_provider_send();
         self.last_answered_ms = self.last_start_answer.take().map_or(now_ms, |answer| {
             now_ms.saturating_sub(answer.elapsed().as_millis() as u64)
         });
@@ -1749,8 +1774,9 @@ impl LiveHold {
                         return Ok(self.usage_id());
                     }
                 } else if request.hold.is_none() && hold.is_some() {
+                    let minute = budget.reservation(hold, self.reservation.usage);
                     self.minute_reservations
-                        .push((self.allowed_until_ms, budget.reservation(hold)));
+                        .push((self.allowed_until_ms, minute));
                 }
             }
             Err(CheckRefusal::Unavailable(_)) if now_ms < grace_until => {
@@ -1894,7 +1920,7 @@ mod tests {
             }
         }
 
-        async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
+        async fn release(&self, _: &Hold, _: ReleaseUse) -> Result<ReleaseReply, Unanswered> {
             panic!("the owner granted no hold")
         }
     }

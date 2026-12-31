@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use colliculus_core::{
     budget::{
         unpriced_capability, Attribution, BatchEstimator, Budget, CatalogStatus, Hold,
-        LimitVerdict, OwnedId, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
+        LimitVerdict, OwnedId, Owner, ReleaseUse, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
     },
     usage::{UsageReaderPresence, SPENDING_TRACKER},
 };
@@ -22,8 +22,9 @@ use colliculus_engines::rows::{
 use cortexkit_causes::Causes;
 use cortexkit_role_budget::{
     ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
-    WithdrawReply, WithdrawRequest, CONTRACT, LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER,
-    MEDIA_OUTPUT_FACTS_CAPABILITY, RELEASE, SPENDING_UNSETTLED_CONSUMER, VERDICT, WITHDRAW,
+    WithdrawReply, WithdrawRequest, BUDGET_RELEASE_UNUSED_CAPABILITY, CONTRACT,
+    LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER, MEDIA_OUTPUT_FACTS_CAPABILITY, RELEASE,
+    SPENDING_UNSETTLED_CONSUMER, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind},
@@ -293,11 +294,22 @@ impl Owner for SpendingTracker {
         )
     }
 
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
-        let request = ReleaseRequest::new(&hold.id);
+    async fn release(&self, hold: &Hold, usage: ReleaseUse) -> Result<ReleaseReply, Unanswered> {
+        let mut request = ReleaseRequest::new(&hold.id);
+        let optional = (usage == ReleaseUse::NothingSent).then_some(OptionalParams {
+            capability: BUDGET_RELEASE_UNUSED_CAPABILITY,
+            omit: |params| {
+                if let Some(fields) = params.as_object_mut() {
+                    fields.remove("nothing_sent");
+                }
+            },
+        });
+        if optional.is_some() {
+            request = request.with_nothing_sent();
+        }
         let reply = self
             .transport
-            .call_resolved(RELEASE, serde_json::json!(request), None, Some(&hold.owner))
+            .call_resolved_with_optional(RELEASE, json!(request), None, Some(&hold.owner), optional)
             .await;
         let (body, _) = resolved_answer(reply)?;
         cortexkit_role_budget::decode_release_reply(&body).map_err(unreadable)

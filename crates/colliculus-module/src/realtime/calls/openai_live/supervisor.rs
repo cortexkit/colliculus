@@ -97,7 +97,10 @@ impl Calls {
                     Ok(_) => Ok(()),
                     Err(error) => {
                         if let Some(hold_id) = hold_id {
-                            let _ = self.budget.release(&hold_id).await;
+                            let _ = self
+                                .budget
+                                .release(&hold_id, budget::ReleaseUse::MayHaveBeenSent)
+                                .await;
                         }
                         if error.code == "call_id_reuse" {
                             // The call already ended; nothing is left to extend.

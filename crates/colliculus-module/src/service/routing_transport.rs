@@ -613,7 +613,18 @@ impl CapabilityTransport {
                 Err(error) => return Attempt::Done(Err(error)),
             }
         } else {
-            (provider, false)
+            let supports_optional = if let Some(optional) =
+                optional.filter(|_| expected_owner.is_none_or(|owner| owner == provider.id))
+            {
+                // A missing declaration must not prevent the legacy request.
+                self.directory
+                    .modules(optional.capability)
+                    .await
+                    .is_ok_and(|owners| owners.iter().any(|owner| owner == &provider.id))
+            } else {
+                false
+            };
+            (provider, supports_optional)
         };
         // Check the provider for this attempt, not the one before a route was refused.
         if expected_owner.is_some_and(|owner| owner != provider.id) {

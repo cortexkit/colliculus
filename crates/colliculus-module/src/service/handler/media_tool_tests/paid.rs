@@ -502,6 +502,45 @@ async fn paid_image_task_stores_output_usage_and_succeeds() {
 }
 
 #[tokio::test]
+async fn cancelling_two_images_after_one_provider_send_keeps_the_ordinary_release() {
+    let mut f = remote(Kind::Image, "image/png", "rate.output_image.per_image");
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1sAAAAASUVORK5CYII=").unwrap();
+    let Paid { jobs, sent, .. } = attach_paid_lane(
+        &mut f,
+        JobOutput::Image(ImageOutput::new(vec![media("image/png", &png)])),
+    )
+    .await;
+    let (error, task) = f
+        .head(
+            "media",
+            json!({"action":"generate","kind":"image","provider":PROVIDER,
+        "model":MODEL,"prompt":PROMPT,"size":"512x512","count":2}),
+        )
+        .await;
+    assert_eq!(error, None, "{task}");
+    assert_eq!(task["status"], "accepted");
+    f.tick(0).await;
+    tokio::time::timeout(Duration::from_secs(2), jobs.settle())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    let (error, cancelled) = f
+        .head(
+            "media",
+            json!({"action":"cancel","task_id":task["task_id"]}),
+        )
+        .await;
+    assert_eq!(error, None, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *f.fake.release_uses.lock().unwrap(),
+        [colliculus_core::budget::ReleaseUse::MayHaveBeenSent]
+    );
+}
+
+#[tokio::test]
 async fn paid_task_reports_that_it_was_served_before_its_finish_if_its_own_route_offers_that() {
     for offered in [true, false] {
         let mut f = remote(Kind::Synthesize, "audio/wav", "rate.input.per_character");

@@ -320,6 +320,9 @@ impl MediaTools {
             .unfinished_is_void()
             .map_err(Code::startup_refusal)?
         {
+            if void == Void::Elsewhere {
+                self.restored_old_copy.store(true, Ordering::Release);
+            }
             // A failure here fails the start: nothing may go on as if it were new.
             // A task that was already stopped sends nothing, and its cancellation wins.
             // One that its agent was never told about sends nothing either. It is cleaned

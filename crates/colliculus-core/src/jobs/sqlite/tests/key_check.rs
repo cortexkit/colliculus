@@ -62,7 +62,11 @@ impl budget::Owner for Tracker {
         }
     }
 
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+    async fn release(
+        &self,
+        hold: &Hold,
+        _: budget::ReleaseUse,
+    ) -> Result<ReleaseReply, budget::Unanswered> {
         if self.replaced.load(Ordering::SeqCst) && hold.owner != "replacement-tracker" {
             return Err(budget::Unanswered::OtherOwner);
         }

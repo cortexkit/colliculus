@@ -75,7 +75,11 @@ impl Owner for ChangingOwner {
         }
     }
 
-    async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
+    async fn release(
+        &self,
+        _: &Hold,
+        _: colliculus_core::budget::ReleaseUse,
+    ) -> Result<ReleaseReply, Unanswered> {
         panic!("a wait must not create a hold")
     }
 }

@@ -234,7 +234,10 @@ impl Calls {
                             self.now(),
                         ) {
                             if let Some(hold_id) = hold_id {
-                                let _ = self.budget.release(&hold_id).await;
+                                let _ = self
+                                    .budget
+                                    .release(&hold_id, budget::ReleaseUse::MayHaveBeenSent)
+                                    .await;
                             }
                             if error.code == "call_id_reuse" {
                                 return;

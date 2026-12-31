@@ -322,6 +322,7 @@ pub(crate) struct Fake {
     pub requests: Mutex<Vec<VerdictRequest>>,
     pub unpriced: Mutex<Vec<UnpricedVerdictRequest>>,
     pub releases: Mutex<Vec<String>>,
+    release_unavailable: AtomicBool,
     pub wire: Mutex<Vec<Vec<u8>>>,
     /// Listed beside `budget/v1`.
     pub capabilities: Mutex<Vec<&'static str>>,
@@ -392,6 +393,25 @@ impl Fake {
             .unwrap()
             .push(LIMITS_KNOWN_CAPABILITY);
         self
+    }
+
+    pub fn with_unused_release(self: Arc<Self>) -> Arc<Self> {
+        self.capabilities
+            .lock()
+            .unwrap()
+            .push(BUDGET_RELEASE_UNUSED_CAPABILITY);
+        self
+    }
+
+    pub fn release_params(&self) -> Vec<Value> {
+        self.wire
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap())
+            .filter(|request| request["method"] == RELEASE)
+            .map(|mut request| request["params"].take())
+            .collect()
     }
 
     pub fn stays_away(self: Arc<Self>) -> Arc<Self> {
@@ -545,7 +565,18 @@ impl PeerTransport for Fake {
             }
             RELEASE => {
                 let request: ReleaseRequest = serde_json::from_value(params).unwrap();
+                assert!(
+                    !request.nothing_sent
+                        || self
+                            .capabilities
+                            .lock()
+                            .unwrap()
+                            .contains(&BUDGET_RELEASE_UNUSED_CAPABILITY)
+                );
                 self.releases.lock().unwrap().push(request.hold_id);
+                if self.release_unavailable.swap(false, Ordering::Relaxed) {
+                    return Err(PeerError::Unavailable);
+                }
                 Ok(
                     serde_json::to_vec(&serde_json::json!({"result": ReleaseReply::new(true)}))
                         .unwrap(),
@@ -608,7 +639,11 @@ impl colliculus_core::budget::Owner for Ordered {
             .map(LimitVerdict::legacy)
     }
 
-    async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
+    async fn release(
+        &self,
+        _: &Hold,
+        _: colliculus_core::budget::ReleaseUse,
+    ) -> Result<ReleaseReply, Unanswered> {
         Ok(ReleaseReply::new(true))
     }
 }
@@ -842,7 +877,8 @@ async fn the_first_question_is_repeated_only_for_a_key_that_it_did_not_name() {
         Verdict::Refuse {
             limit: key_limit("other-key"),
         },
-    ]);
+    ])
+    .with_unused_release();
     let client = fake.client();
     let first = priced("base").with_key(Some("named-key".into()));
     let mut hold = LiveHold::start(&client, first, None).await.unwrap();
@@ -864,6 +900,44 @@ async fn the_first_question_is_repeated_only_for_a_key_that_it_did_not_name() {
     assert!(fake.releases.lock().unwrap().is_empty());
     hold.release().await;
     assert_eq!(*fake.releases.lock().unwrap(), ["key-hold"]);
+    assert_eq!(
+        fake.release_params(),
+        [json!({"hold_id":"key-hold","nothing_sent":true})]
+    );
+}
+
+#[tokio::test]
+async fn unused_release_rechecks_owner_support_before_repeating_the_request() {
+    let fake = Arc::new(Fake::default()).with_unused_release();
+    let budget = fake.client();
+    let hold = Hold::legacy("fixture-hold");
+    fake.release_unavailable.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        budget.release(&hold, ReleaseUse::NothingSent).await,
+        Err(Unanswered::Unavailable)
+    ));
+
+    // The restarted owner can use the same module id without the capability.
+    // A repeat must not remember the previous installation's capability.
+    fake.capabilities.lock().unwrap().clear();
+    assert!(
+        budget
+            .release(&hold, ReleaseUse::NothingSent)
+            .await
+            .unwrap()
+            .released
+    );
+    assert_eq!(
+        *fake.wire.lock().unwrap(),
+        [
+            management_request(
+                RELEASE,
+                json!({"hold_id":"fixture-hold","nothing_sent":true})
+            )
+            .unwrap(),
+            management_request(RELEASE, json!({"hold_id":"fixture-hold"})).unwrap(),
+        ]
+    );
 }
 
 #[test]

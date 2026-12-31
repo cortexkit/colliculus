@@ -9,6 +9,7 @@ const TASK_REQUEST_ID: &str = "fixture-task-budget-request";
 struct BudgetPeer {
     verdicts: AtomicUsize,
     releases: Mutex<Vec<String>>,
+    release_uses: Mutex<Vec<budget::ReleaseUse>>,
     release_timeout: AtomicBool,
     owner: Option<String>,
     released_holds: Mutex<Vec<Hold>>,
@@ -35,9 +36,14 @@ impl budget::Owner for BudgetPeer {
         Ok(answer)
     }
 
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+    async fn release(
+        &self,
+        hold: &Hold,
+        usage: budget::ReleaseUse,
+    ) -> Result<ReleaseReply, budget::Unanswered> {
         self.releases.lock().unwrap().push(hold.id.clone());
         self.released_holds.lock().unwrap().push(hold.clone());
+        self.release_uses.lock().unwrap().push(usage);
         if self.release_timeout.swap(false, Ordering::SeqCst) {
             return std::future::pending().await;
         }
@@ -489,6 +495,58 @@ async fn budget_hold_owner_round_trips_the_job_column() {
             }]
         );
         assert!(budget_fields(&f, &id).1.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_hold_release_distinguishes_queued_started_and_recovered_jobs() {
+    use budget::ReleaseUse::{MayHaveBeenSent, NothingSent};
+    for (started, recovery, expected) in [
+        (false, false, NothingSent),
+        (true, false, MayHaveBeenSent),
+        (true, true, MayHaveBeenSent),
+    ] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let owner = Arc::new(BudgetPeer::default());
+        let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+        let runner = started.then(|| Arc::new(Runner(dispatch)) as Arc<dyn JobRunner>);
+        let jobs = budgeted_lane(&f, &owner, runner);
+        let mut call = Call::new("legacy-image-call");
+        let (id, grant) = call.submit(&jobs, submission(&f)).await;
+        let _running_attempt = if started {
+            let (_, task, reply) = next_dispatch(&mut dispatched).await;
+            usage(&f)
+                .attempt_started_tool(task.as_ref().unwrap(), 1, 25, Some(&grant))
+                .unwrap();
+            assert_eq!(
+                jobs.status_of(TOOL_PRINCIPAL, &id).unwrap().status,
+                JobStatus::Running
+            );
+            if recovery {
+                // Recovery can see the attempt even without an in-memory runner
+                // or its slot; neither absence makes the hold unused.
+                f.store
+                    .lock()
+                    .unwrap()
+                    .connection()
+                    .execute("UPDATE jobs SET lane_slot=NULL WHERE id=?1", [&id])
+                    .unwrap();
+            }
+            Some(reply)
+        } else {
+            None
+        };
+        if recovery {
+            let replacement = budgeted_lane(&f, &owner, None);
+            replacement.startup().await.unwrap();
+        } else {
+            jobs.cancel(TOOL_PRINCIPAL, CancelRequest::new(id.clone()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(*owner.release_uses.lock().unwrap(), [expected]);
+        assert!(budget_fields(&f, &id).1.is_none());
+        jobs.shutdown().await.unwrap();
     }
 }
 

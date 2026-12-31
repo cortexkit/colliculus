@@ -1054,7 +1054,7 @@ mod tests {
     use async_trait::async_trait;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use colliculus_core::{
-        budget::{Budget, Hold, LimitVerdict, Owner, Unanswered},
+        budget::{Budget, Hold, LimitVerdict, Owner, ReleaseUse, Unanswered},
         clock::Clock,
         context::StubContext,
         jobs::{mark_unsent, LaneOptions},
@@ -1115,6 +1115,7 @@ mod tests {
         good_opens: usize,
         decisions: usize,
         releases: Vec<String>,
+        release_uses: Vec<ReleaseUse>,
         /// The hold that Spending Tracker allows with, if it answers.
         hold: Option<&'static str>,
         artifacts: usize,
@@ -1241,8 +1242,14 @@ mod tests {
                 Verdict::allow_with_hold(hold, 1_000_000),
             )))
         }
-        async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
-            self.script.lock().unwrap().releases.push(hold.id.clone());
+        async fn release(
+            &self,
+            hold: &Hold,
+            usage: ReleaseUse,
+        ) -> Result<ReleaseReply, Unanswered> {
+            let mut script = self.script.lock().unwrap();
+            script.releases.push(hold.id.clone());
+            script.release_uses.push(usage);
             Ok(ReleaseReply::new(true))
         }
     }
@@ -2896,6 +2903,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cancelling_an_order_with_its_child_still_queued_releases_an_unused_hold() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.hold_id = Some(Hold::legacy("fixture-hold"));
+        tools.save_task(&mut task).unwrap();
+        f.tick(&tools, 0).await;
+        let task = tools.tasks.get(&task.id).unwrap().unwrap();
+        let (_, child) = f
+            .jobs
+            .lookup_tool_job(task.positions()[0].client_job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.status, JobStatus::Queued);
+        let reply = tools.cancel(&task.owner.clone(), task).await.unwrap();
+        assert_eq!(reply["status"], "cancelled");
+        let script = f.peer.script.lock().unwrap();
+        assert_eq!(script.releases, ["fixture-hold"]);
+        assert_eq!(script.release_uses, [ReleaseUse::NothingSent]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn durable_cancel_wins_before_checks_and_before_delivery_of_a_done_child() {
         for done_child in [false, true] {
             let f = Fixture::new();
@@ -2922,7 +2951,16 @@ mod tests {
             assert!(f.calls("artifact.create").is_empty());
             assert!(f.calls("awaited_work.finish").is_empty());
             assert_eq!(f.calls("awaited_work.cancel").len(), 1);
-            assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+            let script = f.peer.script.lock().unwrap();
+            assert_eq!(script.releases, ["fixture-hold"]);
+            assert_eq!(
+                script.release_uses,
+                [if done_child {
+                    ReleaseUse::MayHaveBeenSent
+                } else {
+                    ReleaseUse::NothingSent
+                }]
+            );
         }
     }
 

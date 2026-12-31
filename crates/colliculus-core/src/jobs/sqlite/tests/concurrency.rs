@@ -147,7 +147,11 @@ impl budget::Owner for Tracking {
         )))
     }
 
-    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+    async fn release(
+        &self,
+        hold: &Hold,
+        _: budget::ReleaseUse,
+    ) -> Result<ReleaseReply, Unanswered> {
         self.releases.lock().unwrap().push(hold.id.clone());
         self.release_seen.notify_one();
         let held = self.hold_release.lock().unwrap().take();

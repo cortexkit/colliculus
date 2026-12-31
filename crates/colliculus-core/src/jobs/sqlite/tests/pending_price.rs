@@ -129,7 +129,11 @@ impl budget::Owner for OpenCard {
             .map(budget::LimitVerdict::legacy)
     }
 
-    async fn release(&self, _: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+    async fn release(
+        &self,
+        _: &Hold,
+        _: budget::ReleaseUse,
+    ) -> Result<ReleaseReply, budget::Unanswered> {
         Ok(ReleaseReply::new(true))
     }
 }

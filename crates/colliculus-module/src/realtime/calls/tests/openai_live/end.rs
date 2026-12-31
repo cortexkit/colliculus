@@ -1360,7 +1360,10 @@ async fn without_the_calls_permission_the_message_is_given_up() {
 #[tokio::test(start_paused = true)]
 async fn the_lease_lasts_until_the_message_is_done_and_its_end_spares_a_newer_call() {
     const NEXT: &str = "invented-next-call";
-    let f = joined().await;
+    let f = join(LiveFixture::new(
+        BudgetFake::new([allow()]).with_unused_release(),
+    ))
+    .await;
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     f.runner.script(
         "session.send",
@@ -1374,6 +1377,7 @@ async fn the_lease_lasts_until_the_message_is_done_and_its_end_spares_a_newer_ca
     spawn_end(&f, None).await.unwrap();
     entered.notified().await;
     until(|| *f.budget.releases.lock().unwrap() == [HOLD]).await;
+    assert_eq!(f.budget.release_params(), [json!({"hold_id":HOLD})]);
     under_way(&f);
     release.notify_one();
     later(&f, 0).await;

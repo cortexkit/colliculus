@@ -1182,13 +1182,17 @@ async fn refused_spend_fork_slot_or_admission_creates_no_session() {
 
     // Routing refuses the admission: the hold and the quick-question session
     // end, and nothing recorded keeps the call id from a later request.
-    let f = LiveFixture::new(BudgetFake::new([allow(), allow()]));
+    let f = LiveFixture::new(BudgetFake::new([allow(), allow()]).with_unused_release());
     f.routing
         .refuse_next(json!({"code":"account_hold", "message":"fixture refusal",
         "detail":{"class":"transient","until_ms":2000}}));
     let error = f.token(request(Some(OFFER))).await.unwrap_err();
     assert_eq!(error.code, "routing_refused");
     assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+    assert_eq!(
+        f.budget.release_params(),
+        [json!({"hold_id":HOLD,"nothing_sent":true})]
+    );
     assert_eq!(f.runner_calls("session.fork_end"), 1);
     assert!(f.vendor.creates.lock().unwrap().is_empty());
     assert!(f.vault.calls().is_empty());
