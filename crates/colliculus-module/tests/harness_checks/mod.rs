@@ -180,6 +180,7 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
             "realtime",
             "voice-front/v1",
             "word_times",
+            "realtime_languages",
         ])
     );
     let manifest = serde_json::to_value(subject.handler().await.manifest().unwrap()).unwrap();

@@ -1035,7 +1035,12 @@ fn check_no_secret_bytes(name: &str, bytes: &[u8]) {
     visit(&value);
     let token: Option<&Value> = value["answer"]["result"].get("token");
     if let Some(token) = token {
-        assert!(["token_ok.json", "duplex_token_ok.json"].contains(&name));
+        assert!([
+            "token_ok.json",
+            "token_languages_ok.json",
+            "duplex_token_ok.json"
+        ]
+        .contains(&name));
         assert_eq!(token, SAMPLE_PASS);
     }
     if name.ends_with("token_ok.json") {

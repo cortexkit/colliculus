@@ -628,8 +628,7 @@ pub(in crate::realtime::calls::tests) fn request(offer: Option<&str>) -> TokenRe
         MODEL.into(),
         "invented-decision".into(),
     )
-    .with_protocols(vec![CallProtocol::OpenAiLive])
-    .with_languages(vec!["en-ES".into(), "tr-TR".into()]);
+    .with_protocols(vec![CallProtocol::OpenAiLive]);
     match offer {
         Some(offer) => request.with_offer_sdp(offer.into()),
         None => request,
@@ -903,7 +902,8 @@ async fn each_request_for_a_call_reads_the_directory_once() {
 #[tokio::test]
 async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     let f = LiveFixture::new(BudgetFake::new([allow()]));
-    let answer = f.token(request(Some(OFFER))).await.unwrap();
+    let request = request(Some(OFFER)).with_languages(vec!["en-ES".into(), "tr-TR".into()]);
+    let answer = f.token(request).await.unwrap();
     assert_eq!(answer, expected_answer());
     assert_eq!(answer.protocol, CallProtocol::OpenAiLive);
     assert!(answer.token.is_empty() && answer.token_ref.is_empty());

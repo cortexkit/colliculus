@@ -391,7 +391,8 @@
     "stream_transcribe",
     "realtime",
     "voice-front/v1",
-    "word_times"
+    "word_times",
+    "realtime_languages"
   ],
   "jobs_survive_restart": true,
   "preferred": [],
