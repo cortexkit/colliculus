@@ -376,7 +376,7 @@ mod live {
             "built_at_ms": 1, "privacy": {},
         }))
         .unwrap();
-        let (instructions, history) = start("Invented", &pack);
+        let (instructions, history) = start("Invented", &[], &pack);
         assert!(tokens(&instructions) > INSTRUCTIONS_MAX / 2 && !history.is_empty());
         let engine = OpenaiLive::new(Duration::from_secs(30));
         let created = engine

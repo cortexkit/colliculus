@@ -40,7 +40,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
     assert_eq!(
         privacy["properties"]["image"],
         json!({
-            "type": "object", "unevaluatedProperties": false, "title": "Images",
+            "type": "object", "unevaluatedProperties": false, "title": "Images by Fonsos",
             "description": "Controls privacy for the images that your Fonsos make.",
             "required": [], "x-ck-required": false,
             "x-ck-section": "Privacy", "x-ck-order": 230,

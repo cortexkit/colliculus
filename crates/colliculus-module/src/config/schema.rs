@@ -94,7 +94,7 @@ pub(super) fn document() -> Value {
             )))),
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
-                "title": "Provider request caps",
+                "title": "Provider limits (requests per minute)",
                 "x-ck-level": "expert",
                 "x-ck-section": "Limits",
                 "x-ck-order": 308,
@@ -107,16 +107,16 @@ pub(super) fn document() -> Value {
             },
             "transcribe_concurrency": integer(300, 2, 1, "Transcriptions at once", "Set how many transcription jobs can run at once."),
             "realtime_concurrency": integer(301, 4, 1, "Calls and dictation at once", "Set how many calls and live dictation sessions can run at once, together."),
-            "queue_depth": integer(302, 32, 1, "Queue size", "Set how many jobs can wait."),
-            "queue_full_retry_ms": integer(303, 5000, 0, "Retry wait when queue is full", "Set how long callers are told to wait when the queue is full, in milliseconds."),
-            "interactive_max_s": integer(304, 120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
-            "vendor_timeout_s": integer(305, 300, 0, "Provider timeout", "Set how long a provider request may take, in seconds. Videos, most images and long recordings have their own, longer limits."),
-            "renewal_retry_ms": integer(306, 5000, 0, "Renewal retry wait", "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250."),
-            "pack_max_bytes": integer(307, 65536, 0, "Spelling hints size limit", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
+            "queue_depth": integer(302, 32, 1, "Jobs that can wait", "Set how many jobs can wait."),
+            "queue_full_retry_ms": integer(303, 5000, 0, "Wait before another try when the queue is full (milliseconds)", "Set how long callers are told to wait when the queue is full, in milliseconds."),
+            "interactive_max_s": integer(304, 120, 0, "Longest short recording (seconds)", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
+            "vendor_timeout_s": integer(305, 300, 0, "Provider time limit (seconds)", "Set how long a provider request may take, in seconds. Videos, most images and long recordings have their own, longer limits."),
+            "renewal_retry_ms": integer(306, 5000, 0, "Wait before a permission is renewed again (milliseconds)", "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250."),
+            "pack_max_bytes": integer(307, 65536, 0, "Spelling hints size limit (bytes)", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
         },
     });
     let mut images = optional_media_privacy_rule(
-        "Images",
+        "Images by Fonsos",
         "Controls privacy for the images that your Fonsos make.",
         "Choose whether images can use a cloud engine or must stay on your devices.",
     );
